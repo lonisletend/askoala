@@ -1,0 +1,7 @@
+{
+  "uuid": "askoala-p0@askoala.io",
+  "name": "Askoala P0 Platform Bridge",
+  "description": "P0 validation bridge for GNOME Shell integration",
+  "shell-version": ["48"],
+  "version": 3
+}

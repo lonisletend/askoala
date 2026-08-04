@@ -1,0 +1,420 @@
+# Askoala 设计与可行性报告
+
+文档状态：已评审基线  
+最后更新：2026-08-05  
+目标平台：Fedora 42、GNOME、Wayland  
+主要技术栈：Rust、GPUI
+
+## 1. 目标
+
+Askoala 是面向 Linux GNOME Wayland 桌面的常驻启动器，交互形式接近
+Raycast。主程序只负责窗口、输入、展示、插件生命周期和受控的系统能力；
+搜索、应用启动、剪贴板历史和插件管理等用户功能均通过插件提供。
+
+核心目标：
+
+- 使用全局快捷键低延迟唤醒输入窗口。
+- 提供简洁、半透明、可选真实背景模糊的 GPUI 界面。
+- 支持输入框以及列表、明细、面板、加载、错误和刷新状态。
+- 建立版本化、可取消、可流式更新的插件交互协议。
+- 支持用 Rust SDK 开发并安装第三方插件。
+- 内置 `launch`、`clip-stack` 和 `plugin` 三个插件。
+- 以 Fedora 42 的 GNOME Wayland 会话作为首要验收环境。
+
+## 2. 可行性结论
+
+整体可行，但完整功能不能由一个普通 Wayland 客户端独立实现。
+
+| 能力 | 结论 | 关键约束 |
+| --- | --- | --- |
+| GPUI 输入、列表、明细和面板 | 已验证可行 | GPUI API 变化较快，需要固定 revision |
+| 半透明窗口 | 已验证可行 | GPUI alpha surface 在 Fedora 42 正常合成 |
+| 窗口后方真实模糊 | 已验证有条件可行 | GNOME 没有标准协议，由 Shell 扩展实现 |
+| `askoala --toggle` 唤醒 | 已验证有条件可行 | GNOME 扩展路径可靠；无扩展时使用进程重启 fallback |
+| XDG 应用发现和启动 | 可行 | 应遵循 Desktop Entry 规范并通过 GIO 启动 |
+| Rust 第三方插件 | 可行 | 应使用独立进程协议，不加载 Rust 动态库 |
+| 后台剪贴板历史 | 已验证有条件可行 | GNOME 扩展监听 selection，缺失时仅 copy-only |
+| 自动粘贴回原窗口 | 已验证有条件可行 | GNOME 扩展恢复焦点并注入，失败时保留 clipboard |
+
+结论是采用双层实现：
+
+1. 主程序、插件和 SDK 使用 Rust；界面使用 GPUI。
+2. Fedora GNOME 的正式平台桥接扩展使用 JavaScript，提供可靠窗口控制、真实
+   模糊、剪贴板监听、原焦点记录和粘贴注入等桌面特权能力；扩展缺失时降级。
+
+没有扩展时必须提供明确的兼容模式：窗口使用半透明纯色；隐藏时结束当前进程，
+下次调用由 D-Bus/systemd 重新创建；剪贴板插件只读取当前可用内容；选择历史后
+至少能写入剪贴板，无法注入时由用户手动粘贴。
+
+## 3. 设计原则
+
+- **常驻优先**：GNOME 扩展可用时主进程在登录后启动，窗口预创建并以最小化
+  状态常驻；降级模式允许隐藏时退出。
+- **插件隔离**：内置与第三方功能都走同一套协议，插件崩溃不带崩主程序。
+- **宿主渲染**：插件返回声明式数据，不能注入 GPUI 组件或任意宿主代码。
+- **能力代理**：应用启动、剪贴板、存储、通知等敏感操作由宿主授权并执行。
+- **渐进增强**：无 Shell 扩展时核心启动器仍然可用。
+- **规范优先**：使用 D-Bus、XDG、Desktop Entry、GIO 和 systemd user service。
+- **先验证高风险点**：GPUI 窗口、Wayland 激活、模糊和剪贴板必须先做 spike。
+
+## 4. 系统架构
+
+```text
+GNOME custom shortcut
+  -> askoala --toggle [--plugin ID] [--query TEXT]
+  -> D-Bus: io.askoala.App
+  -> resident daemon / GPUI window
+       |-- session and input router
+       |-- declarative view renderer
+       |-- plugin supervisor
+       |     |-- launch plugin process
+       |     |-- clip-stack plugin process
+       |     `-- plugin-manager process
+       |-- host capability broker
+       |-- SQLite / cache / settings
+       `-- Linux platform adapter
+             |-- XDG / GIO / xdg-activation
+             `-- GNOME Shell platform bridge / explicit fallback
+```
+
+### 4.1 主进程
+
+主进程负责：
+
+- 获取唯一 D-Bus well-known name，保证单实例。
+- 管理 GPUI 主线程、窗口状态、输入状态和焦点。
+- 解析插件命令并维护当前插件 session。
+- 启动、监控、停止和重启插件进程。
+- 校验插件输出并将声明式视图映射为统一 UI。
+- 实施权限、超时、消息大小、并发和资源限制。
+- 持有配置、公共状态、使用频率以及数据库迁移。
+- 通过平台适配层调用桌面能力。
+
+### 4.2 CLI 与单实例
+
+建议命令面：
+
+```text
+askoala daemon
+askoala --toggle
+askoala --show [--plugin ID] [--query TEXT]
+askoala --hide
+askoala plugin list|install|remove|enable|disable
+askoala shortcut command [--plugin ID]
+askoala doctor
+```
+
+`askoala --toggle` 只作为短生命周期 D-Bus 客户端。服务未运行时由 D-Bus
+或 systemd user service 激活。主程序拥有 `io.askoala.App`；正式 GNOME 扩展使用
+独立的 `io.askoala.Platform.Gnome`，避免应用单实例接口和平台特权接口耦合。
+扩展包版本、D-Bus 协议版本和 capability 集合分别管理。
+
+CLI 将 `XDG_ACTIVATION_TOKEN` 作为调用参数交给主进程。在受支持的 GNOME 环境
+中，主进程通过平台适配层调用 Shell 扩展完成窗口无动画最小化/恢复、居中和
+激活。窗口已经显示时再次调用 toggle 应隐藏窗口；所有窗口命令由主进程串行化，
+服务冷启动期间收到的命令在 GPUI 窗口创建和平台握手完成后执行。
+
+登录启动时，平台扩展应在目标窗口首次可见前完成最小化，避免常驻预创建造成
+窗口闪现。扩展不可用时登录启动不创建无法隐藏的窗口，等待首次 CLI/D-Bus 调用。
+
+GPUI 0.2.2 的 Linux `App::hide()` 为空操作，且其 Wayland 激活路径不能消费由
+CLI 转交的 token。因此无扩展模式不保留无法恢复的隐藏窗口：执行 hide 后退出
+进程并释放 D-Bus name，下次调用重新激活服务并创建窗口。该模式保留应用搜索，
+但不承诺常驻唤醒延迟、后台剪贴板或确定性跨进程激活。首版不维护 GPUI 私有
+补丁，平台适配层保留未来切换到上游修复或标准协议实现的边界。
+
+GNOME 自定义快捷键可绑定：
+
+```bash
+askoala --toggle
+askoala --toggle --plugin clip-stack
+askoala --toggle --plugin plugin
+```
+
+### 4.3 窗口模型
+
+使用无边框普通 `xdg_toplevel`。不以 `wlr-layer-shell` 为基础，因为 GNOME
+不原生支持该协议。窗口状态机为：
+
+```text
+ResidentMinimized -> Showing -> Visible -> Hiding -> ResidentMinimized
+                                  |  |
+                                  |  `-> Detail / Action / Panel
+                                  `-> SwitchingPlugin
+```
+
+`ResidentMinimized` 只用于 GNOME 扩展后端，不关闭唯一 GPUI 窗口；扩展缺失时
+`Hiding` 转为进程退出。Shell 扩展执行 compositor 窗口操作，Rust 状态机串行化
+请求并处理后端断连。窗口展示时恢复输入和选中项，或者根据配置清空。失焦默认
+无动画隐藏，可配置关闭；位置记忆和显示器选择也作为设置。
+
+## 5. UI 设计
+
+### 5.1 布局
+
+- 默认宽度约 720 px，内容高度随结果变化但设最大值。
+- 顶部固定输入区域；下方为结果区域，避免输入时布局跳动。
+- 列表模式用于高频搜索；明细模式采用列表和预览分栏；面板模式用于管理、
+  表单、状态和操作。
+- 宿主统一管理选中态、滚动、键盘导航、loading、empty 和 error。
+- 图标、行高、按钮和面板使用稳定尺寸，动态内容不能改变主要交互位置。
+
+### 5.2 玻璃效果
+
+三档外观能力：
+
+- `auto`：检测 Shell 扩展，存在时启用真实模糊，否则使用半透明 fallback。
+- `blur`：要求 GNOME 扩展支持，不满足时报告诊断错误。
+- `translucent`：仅 GPUI alpha 合成，不承诺背景模糊。
+
+不能通过屏幕截图模拟实时模糊，因为 ScreenCast Portal 会引入授权、延迟和
+隐私问题。Shell 扩展实现依赖 GNOME/Mutter API，需要按 GNOME 主版本维护。
+
+### 5.3 键盘交互
+
+- 上下键移动选择，Enter 执行主动作。
+- Escape 先关闭明细或动作层，再返回 launch，最后隐藏窗口。
+- Tab 在面板控件间移动。
+- Ctrl+R 请求当前插件刷新。
+- 插件切换后输入参数是否保留由路由规则和插件 manifest 共同决定。
+
+## 6. 插件系统
+
+### 6.1 为什么不用动态库
+
+Rust 没有稳定 ABI。直接加载 `.so` 会绑定编译器和依赖版本，插件还可在宿主
+地址空间内崩溃或产生未定义行为。因此所有插件均为独立可执行程序，通过
+stdio 上的版本化协议通信。内置插件可以预启动并保持常驻，以满足性能要求。
+
+### 6.2 插件包
+
+```text
+<plugin-id>/
+  plugin.toml
+  bin/<executable>
+  assets/
+  LICENSE
+```
+
+示例 manifest：
+
+```toml
+manifest_version = 1
+id = "clip-stack"
+name = "Clipboard History"
+version = "0.1.0"
+protocol = 1
+entrypoint = "bin/clip-stack"
+argument_mode = "optional" # none | optional | required
+aliases = ["clip", "clipboard"]
+capabilities = ["clipboard.read", "clipboard.write", "input.paste", "storage"]
+```
+
+系统插件位于 `/usr/share/askoala/plugins` 和 `/usr/libexec/askoala/plugins`；
+用户插件位于 `$XDG_DATA_HOME/askoala/plugins/<id>/<version>`。安装和升级必须
+使用临时目录校验后原子切换版本。
+
+### 6.3 通信协议
+
+协议采用带 `Content-Length` framing 的双向 JSON-RPC 2.0。基础消息：
+
+- `initialize`：协商协议版本、locale、主题和已授权能力。
+- `open_session` / `close_session`：创建和销毁一次插件交互。
+- `query_changed` / `cancel_query`：传递输入、光标和查询序号。
+- `render` / `patch`：完整视图或增量更新。
+- `invoke_action`：执行选中项、按钮或表单动作。
+- `request_refresh`：手动、定时或数据源变更刷新。
+- `host_call`：插件向宿主请求受控系统能力。
+- `set_input` / `switch_plugin` / `close_window`：受限的 UI 流程控制。
+
+每次查询包含递增 `query_id`，每个渲染结果包含 `revision`。宿主丢弃过期响应，
+在新查询到来时发送取消消息。长操作通过 patch 流式返回，不阻塞输入。
+
+### 6.4 声明式视图
+
+首版支持：
+
+- `ListView`：item ID、图标、标题、副标题、匹配片段、状态和 actions。
+- `DetailView`：标题、元数据、纯文本或受限 Markdown、预览和 actions。
+- `PanelView`：section、键值、表格、进度、表单控件和空状态。
+- `RenderState`：loading、ready、empty、error、stale。
+- `RefreshPolicy`：manual、interval、source-change。
+
+宿主负责样式、可访问性、焦点、滚动和键盘操作。插件输出需要设置节点数、
+文本长度、图片大小和消息总大小上限。
+
+### 6.5 Rust SDK
+
+SDK 提供：
+
+- `Plugin` trait 和默认异步 runtime。
+- 所有协议类型、manifest 类型和能力封装。
+- stdio framing、取消、日志和错误转换。
+- mock host、协议一致性测试和插件模板。
+- 与宿主版本兼容性检查。
+
+## 7. 输入路由
+
+- 普通输入和空输入默认交给 `launch`。
+- `launch` 结果同时包含应用和可调用插件。
+- 选择应用后执行 launch action 并隐藏窗口。
+- 选择插件后创建该插件 session；参数模式决定立即展示还是继续输入。
+- `clip foo` 通过 alias 进入 `clip-stack`，并将 `foo` 作为初始参数。
+- 有选中项时 Enter 调用其主 action；无选中项时可调用插件 default submit。
+- CLI 的 `--plugin` 绕过 alias 解析，适合系统快捷键和脚本。
+
+路由语法首版只解析第一个空白分隔 token，剩余内容原样传入插件，避免过早
+引入复杂 shell quoting 语义。
+
+## 8. 内置插件
+
+### 8.1 launch
+
+`launch` 在守护进程启动时预启动，负责应用和插件索引。
+
+数据源：
+
+- `$XDG_DATA_HOME/applications`。
+- `$XDG_DATA_DIRS/*/applications`。
+- 用户和系统 Flatpak export share 目录。
+- 系统与用户插件 manifest。
+
+行为要求：
+
+- 遵守 `Hidden`、`NoDisplay`、`OnlyShowIn`、`NotShowIn` 和 `TryExec`。
+- 使用文件路径、mtime 和摘要做增量缓存。
+- 使用 `notify` 监听数据源，并每 5 分钟进行一次兜底扫描。
+- 使用 `nucleo-matcher` 模糊匹配名称、通用名称、关键词和插件 alias。
+- 将匹配分、使用频率和最近使用时间组合排序。
+- 按 Freedesktop Icon Theme 规范解析和缓存图标。
+- 通过 GIO 启动应用，不能把 Desktop Entry 的 `Exec` 交给 shell。
+
+性能目标：常驻唤醒到可输入低于 100 ms；常见规模下查询 P95 低于 50 ms；
+索引刷新不阻塞 UI。
+
+### 8.2 clip-stack
+
+首版保存文本历史，使用 SQLite WAL 和内容 hash 去重。配置包括最大条数、
+保留期、最大单项大小、暂停记录和应用排除列表。
+
+GNOME 完整后端流程：
+
+1. Shell 扩展监听 selection owner 变化，通过 D-Bus 发送文本。
+2. 唤醒 Askoala 前保存最后一个非 Askoala 焦点窗口。
+3. 用户选择记录后，宿主隐藏窗口并写入剪贴板。
+4. 扩展恢复目标窗口并注入粘贴组合键。
+5. 失败时保留剪贴板内容并退化为“已复制”。
+
+剪贴板可能包含密码和令牌。数据库文件权限必须为用户私有；需要支持快速
+暂停和清空。持久化加密、图片、文件列表和密码管理器集成不进入首个 MVP。
+
+### 8.3 plugin
+
+展示插件 ID、版本、来源、状态、权限、运行健康度和快捷键命令，并支持安装、
+卸载、启用、禁用和重启。内置插件不可卸载，只能重置。
+
+首版输出可供 GNOME 设置绑定的命令。自动写入 `gsettings` 放在后续阶段，且
+必须检测冲突、使用独立 custom-keybinding 路径，不能覆盖已有配置。
+
+## 9. GNOME Shell 扩展
+
+扩展是 Fedora GNOME 的正式平台适配器，但安装或运行失败时主程序可以降级；
+扩展不包含搜索或业务逻辑。职责限制为：
+
+- 无动画最小化、恢复、居中和激活 Askoala 窗口，实现确定性的常驻 toggle。
+- 默认在 Askoala 失焦后隐藏，并接受主程序同步的配置。
+- 为 Askoala 窗口启用 GNOME 合成器模糊效果。
+- 监听剪贴板 owner/content 变化。
+- 记录唤醒前的焦点窗口。
+- 在明确请求后恢复目标并执行粘贴。
+- 通过 `io.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小 D-Bus 接口。
+
+首版基础 capability 为 `window-control-v1` 和 `focus-policy-v1`；P6 再增加
+`blur-v1`、`clipboard-feed-v1` 和 `paste-v1`。调用方不能只依赖扩展包版本判断
+能力，必须同时检查 D-Bus 协议版本和 capability。
+
+扩展使用 GNOME 私有 API，必须声明支持的 Shell 版本。应用需要监听 D-Bus name
+owner 变化，在扩展禁用、重启或协议不兼容时进入 fallback。GNOME Shell 会缓存
+扩展 ES module；升级扩展后若无法热加载，安装流程必须明确提示重新登录。
+
+## 10. 数据、目录与配置
+
+```text
+$XDG_CONFIG_HOME/askoala/config.toml
+$XDG_STATE_HOME/askoala/state.sqlite
+$XDG_CACHE_HOME/askoala/
+$XDG_DATA_HOME/askoala/plugins/
+$XDG_RUNTIME_DIR/askoala/
+```
+
+数据库使用显式 schema version 和向前迁移。公共库保存插件注册状态、权限和
+使用频率；插件私有数据使用独立命名空间或独立数据库，卸载时由用户决定是否
+保留。日志通过 `tracing` 输出至 user journal，并包含 plugin ID 和 request ID。
+
+## 11. 安全与可靠性
+
+- manifest 声明能力，安装时授权；未授权的 host call 返回结构化错误。
+- 对文件、网络、剪贴板、粘贴、应用启动和通知分别授权。
+- 外部插件通过 `bubblewrap` 按能力隔离；独立进程本身不等于沙箱。
+- 校验包路径穿越、文件 hash、可执行路径、协议版本和宿主版本范围。
+- 插件设置启动超时、请求超时、退避重启和崩溃熔断。
+- 限制 stdout 协议大小；stderr 单独采集，防止日志破坏协议流。
+- 数据库迁移前备份关键元数据，刷新缓存使用事务和原子替换。
+- 禁止通过 shell 执行 Desktop Entry、插件 action 或用户输入。
+
+## 12. 建议 Cargo 工作区
+
+```text
+crates/askoala-app             CLI、D-Bus、进程生命周期
+crates/askoala-ui              GPUI 窗口和声明式渲染
+crates/askoala-core            session、路由、配置、公共模型
+crates/askoala-protocol        JSON-RPC 类型和 framing
+crates/askoala-plugin-sdk      第三方 Rust SDK
+crates/askoala-plugin-runtime  进程监管、权限和 host calls
+crates/askoala-platform-linux  XDG、GIO、Wayland activation
+plugins/launch
+plugins/clip-stack
+plugins/plugin-manager
+extensions/gnome
+packaging/rpm
+```
+
+候选依赖包括固定 revision 的 `gpui`、`zbus`、`tokio`、`serde`、`rusqlite`、
+`notify`、`nucleo-matcher`、`freedesktop-desktop-entry`、`gio/glib`、`tracing`、
+`toml`、`semver`、`thiserror` 和 `anyhow`。依赖版本在技术验证后锁定。
+
+## 13. 测试策略
+
+- 单元测试：路由、manifest、协议序列化、权限、排序、Desktop Entry 过滤。
+- 协议测试：取消、乱序响应、消息截断、超限、插件崩溃和自动重启。
+- 集成测试：mock plugin、真实内置插件、数据库迁移和目录刷新。
+- UI 测试：键盘导航、长文本、空状态、明细切换和多 DPI 截图对比。
+- 平台测试：Fedora 42 GNOME Wayland 实机上的激活、无动画失焦隐藏、扩展断连、
+  模糊和剪贴板。
+- 平台协议测试：扩展缺失、版本不匹配、capability 缺失和 D-Bus owner 变化。
+- 打包测试：全新用户环境安装、升级、卸载和 user service 生命周期。
+
+关键验收指标：
+
+- 任何插件崩溃不导致主程序退出。
+- 过期查询响应永远不能覆盖新查询结果。
+- 启动应用不经过 shell。
+- Shell 扩展不可用时应用仍能通过退出/重新激活生命周期搜索和启动应用。
+- 诊断命令能说明窗口、透明、模糊、clipboard 和 paste 后端的实际状态。
+
+## 14. 主要风险与决策门槛
+
+| 风险 | 影响 | 控制措施 |
+| --- | --- | --- |
+| GPUI Linux API 或透明窗口不满足要求 | 高 | 固定 revision，隔离 UI crate，阶段 0 验证 |
+| xdg-activation 无法稳定传递 | 高 | GNOME 扩展负责常驻 toggle；token 仅作无扩展 fallback |
+| GNOME blur 私有 API 变化 | 中高 | 扩展版本化，fallback 为半透明 |
+| GNOME 扩展升级需重新登录 | 中 | 协议兼容检测、安装提示和升级验收 |
+| 剪贴板监听或注入不稳定 | 高 | 多后端、copy-only fallback、阶段 0 验证 |
+| 插件协议过度设计 | 中 | 首版只支持三种视图和必要 host calls |
+| 第三方插件安全 | 高 | 权限代理、bubblewrap、限制和熔断 |
+
+阶段 0 已确认 GPUI 0.2.2 不能独立完成 Linux 隐藏和可靠的跨进程激活。首版选择
+GNOME 扩展作为目标平台的窗口控制后端，不维护 GPUI fork；如果后续上游补齐
+相应 API，再通过平台适配层切换。输入法、透明窗口、多显示器、混合 DPI、模糊、
+剪贴板和常驻窗口路径均已通过 Fedora 42 实机验证。

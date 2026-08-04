@@ -1,0 +1,19 @@
+[workspace]
+members = ["spikes/gpui-smoke"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.92"
+
+[workspace.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["wayland"] }
+unicode-segmentation = "=1.13.3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
