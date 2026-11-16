@@ -221,6 +221,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "askoala-core",
+ "askoala-fake-providers",
  "askoala-platform-linux",
  "askoala-ui",
  "clap",
@@ -242,6 +243,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "toml 1.1.4+spec-1.1.0",
+]
+
+[[package]]
+name = "askoala-fake-providers"
+version = "0.1.0"
+dependencies = [
+ "askoala-core",
+ "tracing",
 ]
 
 [[package]]
@@ -268,7 +277,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "askoala-core",
+ "futures",
  "gpui",
+ "tracing",
  "unicode-segmentation",
 ]
 

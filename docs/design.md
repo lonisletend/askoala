@@ -165,7 +165,8 @@ GPUI 0.2.2 在 Linux 上关闭最后一个窗口时停止事件循环。`vendor/
 
 ### 5.1 布局
 
-- 默认宽度约 720 px，内容高度随结果变化但设最大值。
+- 窗口固定 720×460 px。Wayland 客户端改变尺寸会触发重新 configure，导致跳动，
+  因此不随结果数量调整高度。
 - 顶部固定输入区域；下方为结果区域，避免输入时布局跳动。
 - 列表模式用于高频搜索；明细模式采用列表和预览分栏；面板模式用于管理、
   表单、状态和操作。
@@ -192,9 +193,10 @@ GPUI 0.2.2 在 Linux 上关闭最后一个窗口时停止事件循环。`vendor/
 
 ### 5.3 键盘交互
 
-- 上下键移动选择，Enter 执行主动作。
-- Escape 先关闭明细或动作层，再返回 launch，最后隐藏窗口。
-- Tab 在面板控件间移动。
+- 上下键移动选择，PageUp/PageDown 翻页，Enter 执行主动作。
+- Ctrl+K 打开当前项的动作面板，面板内上下选择、Enter 执行。
+- Tab 进入选中项指向的命令。
+- Escape 依次关闭动作面板、返回列表、退出命令回到 launch，最后隐藏窗口。
 - Ctrl+R 请求当前插件刷新。
 - 插件切换后输入参数是否保留由路由规则和插件 manifest 共同决定。
 
@@ -256,9 +258,14 @@ capabilities = ["clipboard.read", "clipboard.write", "input.paste", "storage"]
 
 - `ListView`：item ID、图标、标题、副标题、匹配片段、状态和 actions。
 - `DetailView`：标题、元数据、纯文本或受限 Markdown、预览和 actions。
-- `PanelView`：section、键值、表格、进度、表单控件和空状态。
+- `PanelView`：推迟到 P5，由插件管理器的实际需要决定形态。
 - `RenderState`：loading、ready、empty、error、stale。
 - `RefreshPolicy`：manual、interval、source-change。
+
+内置插件实现进程内 `Provider` 接口：宿主在后台线程调用 `query`，插件通过
+回调推送一次或多次 `ViewUpdate`（流式），每次带 `query_id`；宿主只接受当前
+`query_id` 的结果，新查询开始时旧查询被视为取消。P3 的外部插件进程适配到同一
+接口。
 
 宿主负责样式、可访问性、焦点、滚动和键盘操作。插件输出需要设置节点数、
 文本长度、图片大小和消息总大小上限。

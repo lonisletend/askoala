@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 askoala-core = { path = "../askoala-core" }
 askoala-platform-linux = { path = "../askoala-platform-linux" }
+askoala-fake-providers = { path = "../askoala-fake-providers" }
 askoala-ui = { path = "../askoala-ui" }
 anyhow.workspace = true
 clap.workspace = true

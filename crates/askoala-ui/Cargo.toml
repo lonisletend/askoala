@@ -9,7 +9,9 @@ publish = false
 [dependencies]
 askoala-core = { path = "../askoala-core" }
 anyhow.workspace = true
+futures.workspace = true
 gpui.workspace = true
+tracing.workspace = true
 unicode-segmentation.workspace = true
 
 [lints]

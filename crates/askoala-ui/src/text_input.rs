@@ -2,10 +2,10 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla, point, prelude::*, px,
-    relative, rgba, size,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, IntoElement,
+    LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style,
+    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla, point, prelude::*,
+    px, relative, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -53,6 +53,13 @@ actions!(
     ]
 );
 
+/// Committed text changed. IME composition (marked text) does not emit it, so
+/// queries run on the converted text rather than on pinyin.
+#[derive(Clone, Copy, Debug)]
+pub struct InputChanged;
+
+impl EventEmitter<InputChanged> for TextInput {}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -82,6 +89,15 @@ impl TextInput {
         self.focus_handle.focus(window);
     }
 
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
     #[must_use]
     pub fn text(&self) -> SharedString {
         self.content.clone()
@@ -93,6 +109,7 @@ impl TextInput {
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
+        cx.emit(InputChanged);
         cx.notify();
     }
 
@@ -283,6 +300,7 @@ impl EntityInputHandler for TextInput {
         let cursor = range.start + new_text.len();
         self.selected_range = cursor..cursor;
         self.marked_range = None;
+        cx.emit(InputChanged);
         cx.notify();
     }
 

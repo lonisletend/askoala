@@ -1,42 +1,123 @@
 mod text_input;
 
-use askoala_core::CommandRequest;
-use gpui::{
-    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, Render,
-    SharedString, Subscription, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, hsla, prelude::*, px,
-    size,
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
 };
 
-use text_input::TextInput;
+use askoala_core::{
+    CommandRequest,
+    provider::{ActionOutcome, ProviderSet, QueryContext},
+    session::{Effect, Session},
+    view::{Action, Detail, DetailView, Icon, ListItem, Status, View, ViewUpdate},
+};
+use futures::{StreamExt, channel::mpsc};
+use gpui::{
+    AnyElement, App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    Hsla, KeyBinding, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowHandle, WindowKind, WindowOptions, actions, div, hsla, img, prelude::*, px, size,
+    uniform_list,
+};
+use tracing::warn;
+
+use text_input::{InputChanged, TextInput};
 
 pub const APP_ID: &str = "com.lonestack.askoala";
+/// Fixed size: a Wayland client that resizes triggers a new configure and the
+/// layout jumps (docs/design.md section 5.1).
 const WINDOW_WIDTH: f32 = 720.0;
-const WINDOW_HEIGHT: f32 = 360.0;
+const WINDOW_HEIGHT: f32 = 460.0;
+const HEADER_HEIGHT: f32 = 56.0;
+const FOOTER_HEIGHT: f32 = 36.0;
+const ROW_HEIGHT: f32 = 44.0;
+const PAGE_ROWS: isize = 8;
 /// Panel opacity over a compositor blur; low enough for the blur to show.
 const BLURRED_PANEL_ALPHA: f32 = 0.55;
 /// Panel opacity without blur; high enough to keep text readable over any
 /// background.
 const TRANSLUCENT_PANEL_ALPHA: f32 = 0.88;
+const ROOT_PLACEHOLDER: &str = "Search applications and commands";
 
-actions!(askoala_launcher, [Dismiss]);
+mod theme {
+    use gpui::{Hsla, hsla};
 
-/// Emitted when the user dismisses the window; the daemon then destroys it.
+    pub fn text() -> Hsla {
+        hsla(0.0, 0.0, 0.95, 1.0)
+    }
+    pub fn muted() -> Hsla {
+        hsla(0.0, 0.0, 0.64, 1.0)
+    }
+    pub fn accent() -> Hsla {
+        hsla(0.38, 0.60, 0.66, 1.0)
+    }
+    pub fn danger() -> Hsla {
+        hsla(0.0, 0.70, 0.70, 1.0)
+    }
+    pub fn border() -> Hsla {
+        hsla(0.0, 0.0, 1.0, 0.12)
+    }
+    pub fn selection() -> Hsla {
+        hsla(0.0, 0.0, 1.0, 0.10)
+    }
+    pub fn overlay() -> Hsla {
+        hsla(0.60, 0.10, 0.14, 0.97)
+    }
+}
+
+actions!(
+    askoala_launcher,
+    [
+        Dismiss,
+        SelectNext,
+        SelectPrevious,
+        PageDown,
+        PageUp,
+        Confirm,
+        ToggleActions,
+        EnterCommand,
+        Refresh,
+    ]
+);
+
+/// Emitted when the window should go away; the daemon then destroys it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LauncherEvent {
-    /// Escape was pressed.
+    /// Escape with nothing left to unwind.
     Dismissed,
     /// Another window took focus and `hide_on_focus_loss` is enabled.
     FocusLost,
+    /// An action finished and asked to close the window.
+    ActionDone,
+}
+
+/// Per-window settings chosen by the daemon.
+#[derive(Clone)]
+pub struct LauncherOptions {
+    /// Diagnostic label shown in the footer.
+    pub backend: SharedString,
+    /// The compositor blurs behind the window.
+    pub blurred: bool,
+    pub hide_on_focus_loss: bool,
+    pub providers: Arc<ProviderSet>,
 }
 
 pub struct LauncherView {
     input: Entity<TextInput>,
-    plugin: SharedString,
+    session: Session,
+    providers: Arc<ProviderSet>,
+    /// Newest query id, read by provider threads to stop early.
+    latest: Arc<AtomicU64>,
+    updates: mpsc::UnboundedSender<ViewUpdate>,
+    list_scroll: UniformListScrollHandle,
+    detail_scroll: ScrollHandle,
     backend: SharedString,
     panel_alpha: f32,
     was_active: bool,
-    _activation: Option<Subscription>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<LauncherEvent> for LauncherView {}
@@ -44,8 +125,18 @@ impl EventEmitter<LauncherEvent> for LauncherView {}
 impl LauncherView {
     #[must_use]
     pub fn new(options: &LauncherOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let activation = options.hide_on_focus_loss.then(|| {
-            cx.observe_window_activation(window, |view, window, cx| {
+        let input = cx.new(|cx| TextInput::new(ROOT_PLACEHOLDER, cx));
+        let mut subscriptions = vec![cx.subscribe_in(
+            &input,
+            window,
+            |view, input, _: &InputChanged, _window, cx| {
+                let text = input.read(cx).text();
+                let effect = view.session.set_input(&text);
+                view.perform(effect, cx);
+            },
+        )];
+        if options.hide_on_focus_loss {
+            subscriptions.push(cx.observe_window_activation(window, |view, window, cx| {
                 // Only a window that was focused can lose focus; this ignores
                 // the inactive state before the compositor first activates it.
                 if window.is_window_active() {
@@ -54,11 +145,32 @@ impl LauncherView {
                     view.was_active = false;
                     cx.emit(LauncherEvent::FocusLost);
                 }
-            })
-        });
+            }));
+        }
+
+        let (updates, mut receiver) = mpsc::unbounded();
+        cx.spawn(async move |view, cx| {
+            while let Some(update) = receiver.next().await {
+                let applied = view.update(cx, |view, cx| {
+                    if view.session.apply(update) {
+                        cx.notify();
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
-            input: cx.new(|cx| TextInput::new("Search applications and commands", cx)),
-            plugin: "launch".into(),
+            input,
+            session: Session::new(Arc::clone(options.providers.registry())),
+            providers: Arc::clone(&options.providers),
+            latest: Arc::new(AtomicU64::new(0)),
+            updates,
+            list_scroll: UniformListScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
             backend: options.backend.clone(),
             panel_alpha: if options.blurred {
                 BLURRED_PANEL_ALPHA
@@ -66,35 +178,564 @@ impl LauncherView {
                 TRANSLUCENT_PANEL_ALPHA
             },
             was_active: false,
-            _activation: activation,
+            _subscriptions: subscriptions,
         }
     }
 
-    /// Current query text, kept by the daemon across window instances.
+    /// Current input text, kept by the daemon across window instances.
     #[must_use]
     pub fn query(&self, cx: &App) -> SharedString {
         self.input.read(cx).text()
     }
 
-    #[allow(clippy::unused_self, reason = "GPUI action listeners take &mut self")]
-    fn dismiss(&mut self, _: &Dismiss, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(LauncherEvent::Dismissed);
+    /// Applies a CLI request to an existing window.
+    pub fn apply_request(&mut self, request: &CommandRequest, cx: &mut Context<Self>) {
+        let effect = self
+            .session
+            .apply_request(request.plugin.as_deref(), request.query.as_deref());
+        self.perform(effect, cx);
     }
 
-    pub fn apply_request(&mut self, request: &CommandRequest, cx: &mut Context<Self>) {
-        if let Some(plugin) = &request.plugin {
-            self.plugin = plugin.clone().into();
-        }
-        if let Some(query) = &request.query {
-            let query = query.clone();
-            self.input.update(cx, |input, cx| input.set_text(query, cx));
-        }
-        cx.notify();
+    /// First query of a new window: the request wins over the saved input.
+    fn start(&mut self, saved: &str, request: &CommandRequest, cx: &mut Context<Self>) {
+        let effect = match self
+            .session
+            .apply_request(request.plugin.as_deref(), request.query.as_deref())
+        {
+            Effect::None if !self.session.needs_argument() => match self.session.set_input(saved) {
+                Effect::None => self.session.start(),
+                effect => effect,
+            },
+            effect => effect,
+        };
+        self.perform(effect, cx);
     }
 
     pub fn focus(&self, window: &mut Window, cx: &App) {
         self.input.read(cx).focus(window);
     }
+
+    fn perform(&mut self, effect: Effect, cx: &mut Context<Self>) {
+        self.latest
+            .store(self.session.query_id(), Ordering::Release);
+        match effect {
+            Effect::None => {}
+            Effect::Query {
+                command,
+                args,
+                query_id,
+            } => self.spawn_query(&command, args, query_id),
+            Effect::RunProviderAction {
+                command,
+                item_id,
+                action_id,
+            } => {
+                let outcome = self
+                    .providers
+                    .get(&command)
+                    .map_or(ActionOutcome::KeepOpen, |provider| {
+                        provider.invoke(&item_id, &action_id)
+                    });
+                match outcome {
+                    ActionOutcome::CloseWindow => cx.emit(LauncherEvent::ActionDone),
+                    ActionOutcome::KeepOpen => {}
+                    ActionOutcome::Refresh => {
+                        let effect = self.session.refresh();
+                        return self.perform(effect, cx);
+                    }
+                }
+            }
+            Effect::CopyText(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.emit(LauncherEvent::ActionDone);
+            }
+            Effect::Close => cx.emit(LauncherEvent::Dismissed),
+        }
+        self.sync_input(cx);
+        self.list_scroll
+            .scroll_to_item(self.session.selected(), ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn spawn_query(&self, command: &str, args: String, query_id: u64) {
+        let Some(provider) = self.providers.get(command).cloned() else {
+            warn!(command, "no provider registered for command");
+            return;
+        };
+        let updates = self.updates.clone();
+        let cx = QueryContext::new(
+            query_id,
+            Arc::clone(&self.latest),
+            Arc::new(move |update| {
+                let _ = updates.unbounded_send(update);
+            }),
+        );
+        let spawned = thread::Builder::new()
+            .name(format!("askoala-query-{command}"))
+            .spawn(move || provider.query(&args, &cx));
+        if let Err(error) = spawned {
+            warn!(%error, command, "failed to start provider query");
+        }
+    }
+
+    /// Mirrors session-driven input changes (entering or leaving a command)
+    /// into the text field and placeholder.
+    fn sync_input(&self, cx: &mut Context<Self>) {
+        let wanted = self.session.input().to_owned();
+        let placeholder: SharedString = match self.session.locked_command() {
+            Some(command) if self.session.needs_argument() => {
+                format!("Type an argument for {}", command.name).into()
+            }
+            Some(command) => command.description.clone().into(),
+            None => ROOT_PLACEHOLDER.into(),
+        };
+        self.input.update(cx, |input, cx| {
+            if input.text() != wanted.as_str() {
+                input.set_text(wanted, cx);
+            }
+            input.set_placeholder(placeholder, cx);
+        });
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(1, cx);
+    }
+
+    fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(-1, cx);
+    }
+
+    fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(PAGE_ROWS, cx);
+    }
+
+    fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(-PAGE_ROWS, cx);
+    }
+
+    /// Scrolls only when the selection leaves the viewport, and then just
+    /// enough to show it at the edge it crossed, like Raycast and VS Code.
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.session.move_selection(delta);
+        let strategy = if delta > 0 {
+            ScrollStrategy::Bottom
+        } else {
+            ScrollStrategy::Top
+        };
+        self.list_scroll
+            .scroll_to_item(self.session.selected(), strategy);
+        cx.notify();
+    }
+
+    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        let effect = self.session.confirm();
+        self.perform(effect, cx);
+    }
+
+    fn toggle_actions(&mut self, _: &ToggleActions, _: &mut Window, cx: &mut Context<Self>) {
+        self.session.toggle_actions();
+        cx.notify();
+    }
+
+    fn enter_command(&mut self, _: &EnterCommand, _: &mut Window, cx: &mut Context<Self>) {
+        let effect = self.session.tab();
+        self.perform(effect, cx);
+    }
+
+    fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
+        let effect = self.session.refresh();
+        self.perform(effect, cx);
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        let effect = self.session.escape();
+        self.perform(effect, cx);
+    }
+
+    fn render_header(&self) -> impl IntoElement {
+        let badge = self.session.locked_command().map(|command| {
+            div()
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme::selection())
+                .text_sm()
+                .text_color(theme::accent())
+                .child(command.name.clone())
+        });
+        div()
+            .flex_none()
+            .h(px(HEADER_HEIGHT))
+            .w_full()
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .children(badge)
+            .child(div().flex_1().min_w_0().child(self.input.clone()))
+    }
+
+    /// Two-pixel bar under the input; transparent unless loading, so the
+    /// layout never shifts.
+    fn render_progress(&self) -> impl IntoElement {
+        let loading = matches!(self.session.status(), Status::Loading);
+        div().flex_none().h(px(2.0)).w_full().bg(if loading {
+            theme::accent().opacity(0.7)
+        } else {
+            theme::border()
+        })
+    }
+
+    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.session.needs_argument() {
+            let name = self
+                .session
+                .locked_command()
+                .map_or_else(String::new, |command| command.name.clone());
+            return centered(format!("Type an argument for {name}"), theme::muted());
+        }
+        if let Status::Error(message) = self.session.status()
+            && self.session.items().is_empty()
+            && !matches!(self.session.view(), Some(View::Detail(_)))
+        {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(div().text_color(theme::danger()).child(message.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child("Ctrl+R to retry"),
+                )
+                .into_any_element();
+        }
+        let loading = matches!(self.session.status(), Status::Loading);
+        match self.session.view() {
+            None if loading => centered("Loading…", theme::muted()),
+            None => centered("No results", theme::muted()),
+            Some(View::Detail(detail)) => self.render_detail_view(detail),
+            Some(View::List(list)) if list.items.is_empty() => {
+                if loading {
+                    centered("Loading…", theme::muted())
+                } else {
+                    centered(
+                        list.empty_text
+                            .clone()
+                            .unwrap_or_else(|| "No results".to_owned()),
+                        theme::muted(),
+                    )
+                }
+            }
+            Some(View::List(list)) => {
+                let rows = self.render_list(cx);
+                if list.show_detail {
+                    let detail = self
+                        .session
+                        .selected_item()
+                        .and_then(|item| item.detail.clone())
+                        .unwrap_or_default();
+                    div()
+                        .size_full()
+                        .flex()
+                        .child(div().w(px(WINDOW_WIDTH * 0.42)).h_full().child(rows))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .border_l_1()
+                                .border_color(theme::border())
+                                .child(self.render_detail(&detail, "detail-pane")),
+                        )
+                        .into_any_element()
+                } else {
+                    rows
+                }
+            }
+        }
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.session.items().len();
+        let stale = self.session.is_stale();
+        uniform_list(
+            "results",
+            count,
+            cx.processor(|view, range: std::ops::Range<usize>, _window, cx| {
+                let selected = view.session.selected();
+                range
+                    .filter_map(|index| {
+                        let item = view.session.items().get(index)?;
+                        Some(render_row(item, index, index == selected, cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.list_scroll.clone())
+        .size_full()
+        .py_1()
+        .opacity(if stale { 0.55 } else { 1.0 })
+        .into_any_element()
+    }
+
+    fn render_detail_view(&self, detail: &DetailView) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .pt_3()
+                    .text_lg()
+                    .child(detail.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_detail(&detail.detail, "detail-view")),
+            )
+            .into_any_element()
+    }
+
+    fn render_detail(&self, detail: &Detail, id: &'static str) -> impl IntoElement {
+        div()
+            .id(id)
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.detail_scroll)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_sm().child(detail.body.clone()))
+            .children((!detail.metadata.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .children(detail.metadata.iter().map(|(key, value)| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .text_color(theme::muted())
+                                    .child(key.clone()),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(value.clone()))
+                    }))
+            }))
+    }
+
+    fn render_footer(&self) -> impl IntoElement {
+        let command = self.session.command();
+        let name = command.map_or_else(String::new, |command| command.name.clone());
+        let status: Option<(String, Hsla)> = match self.session.status() {
+            Status::Error(message) if !self.session.items().is_empty() => {
+                Some((message.clone(), theme::danger()))
+            }
+            Status::Loading if self.session.is_stale() => {
+                Some(("Updating…".to_owned(), theme::muted()))
+            }
+            Status::Loading if self.session.view().is_some() => {
+                Some(("Loading more…".to_owned(), theme::muted()))
+            }
+            _ => None,
+        };
+        let primary = self
+            .session
+            .actions()
+            .first()
+            .map(|action| action.title.clone());
+        let has_actions = !self.session.actions().is_empty();
+        div()
+            .flex_none()
+            .h(px(FOOTER_HEIGHT))
+            .w_full()
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .border_t_1()
+            .border_color(theme::border())
+            .text_xs()
+            .text_color(theme::muted())
+            .child(div().flex_none().text_color(theme::text()).child(name))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .children(status.map(|(text, color)| div().text_color(color).child(text)))
+                    .when(status_is_none(self), |div| div.child(self.backend.clone())),
+            )
+            .children(primary.map(|title| div().flex_none().child(format!("{title}  ↵"))))
+            .when(has_actions, |div| div.child("Actions  Ctrl+K"))
+    }
+
+    fn render_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cursor = self.session.action_cursor()?;
+        let actions: Vec<Action> = self.session.actions().to_vec();
+        Some(
+            div()
+                .absolute()
+                .right(px(12.0))
+                .bottom(px(FOOTER_HEIGHT + 6.0))
+                .w(px(280.0))
+                .p_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::overlay())
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .children(actions.into_iter().enumerate().map(|(index, action)| {
+                    div()
+                        .id(("action", index))
+                        .h(px(32.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .text_sm()
+                        .when(index == cursor, |row| row.bg(theme::selection()))
+                        .child(div().truncate().child(action.title.clone()))
+                        .on_click(cx.listener(move |view, _, _window, cx| {
+                            let effect = view.session.run(&action);
+                            view.perform(effect, cx);
+                        }))
+                }))
+                .into_any_element(),
+        )
+    }
+}
+
+fn status_is_none(view: &LauncherView) -> bool {
+    match view.session.status() {
+        Status::Error(_) => view.session.items().is_empty(),
+        Status::Loading => view.session.view().is_none(),
+        Status::Ready => true,
+    }
+}
+
+fn centered(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(color)
+        .child(text.into())
+        .into_any_element()
+}
+
+fn render_icon(icon: Option<&Icon>) -> AnyElement {
+    let frame = div()
+        .flex_none()
+        .size(px(28.0))
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden();
+    match icon {
+        Some(Icon::File(path)) => frame
+            .child(img(path.clone()).size(px(24.0)))
+            .into_any_element(),
+        Some(Icon::Glyph(glyph)) => frame
+            .bg(glyph_tint(glyph))
+            .text_sm()
+            .child(glyph.clone())
+            .into_any_element(),
+        None => frame.into_any_element(),
+    }
+}
+
+/// Stable per-glyph tint so rows are easy to tell apart.
+fn glyph_tint(glyph: &str) -> Hsla {
+    let hash = glyph
+        .chars()
+        .fold(0_u32, |acc, c| acc.wrapping_mul(31).wrapping_add(c as u32));
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "hue only needs coarse precision"
+    )]
+    let hue = (hash % 360) as f32 / 360.0;
+    hsla(hue, 0.45, 0.45, 0.55)
+}
+
+fn render_row(
+    item: &ListItem,
+    index: usize,
+    selected: bool,
+    cx: &mut Context<LauncherView>,
+) -> AnyElement {
+    // The outer element spans the list width so the highlight fills the row;
+    // uniform_list does not stretch its children.
+    let content = div()
+        .size_full()
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded_md()
+        .when(selected, |row| row.bg(theme::selection()))
+        .child(render_icon(item.icon.as_ref()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().truncate().text_sm().child(item.title.clone()))
+                .children(item.subtitle.clone().map(|subtitle| {
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(subtitle)
+                })),
+        )
+        .children(item.accessories.iter().map(|accessory| {
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(theme::muted())
+                .child(accessory.clone())
+        }));
+    div()
+        .id(index)
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .px_2()
+        .child(content)
+        .on_click(
+            cx.listener(move |view, event: &gpui::ClickEvent, _window, cx| {
+                view.session.select(index);
+                if event.click_count() >= 2 {
+                    let effect = view.session.confirm();
+                    view.perform(effect, cx);
+                } else {
+                    cx.notify();
+                }
+            }),
+        )
+        .into_any_element()
 }
 
 impl Focusable for LauncherView {
@@ -107,13 +748,24 @@ impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The panel fills the surface: the compositor blurs the whole window, so
         // a transparent margin would show as a square blurred band.
+        let body = self.render_body(cx);
+        let actions = self.render_actions(cx);
         div()
             .key_context("AskoalaLauncher")
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::page_down))
+            .on_action(cx.listener(Self::page_up))
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::toggle_actions))
+            .on_action(cx.listener(Self::enter_command))
+            .on_action(cx.listener(Self::refresh))
             .size_full()
-            .text_color(hsla(0.0, 0.0, 0.95, 1.0))
+            .text_color(theme::text())
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .size_full()
@@ -122,43 +774,11 @@ impl Render for LauncherView {
                     .border_1()
                     .border_color(hsla(0.0, 0.0, 1.0, 0.16))
                     .bg(hsla(0.58, 0.08, 0.10, self.panel_alpha))
-                    .child(
-                        div()
-                            .h(px(64.0))
-                            .w_full()
-                            .px_4()
-                            .flex()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(hsla(0.0, 0.0, 1.0, 0.12))
-                            .child(self.input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .p_4()
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(div().text_sm().child(self.plugin.clone()))
-                                    .child(
-                                        div()
-                                            .text_color(hsla(0.38, 0.60, 0.66, 1.0))
-                                            .child("Askoala"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(hsla(0.0, 0.0, 0.64, 1.0))
-                                    .child(self.backend.clone()),
-                            ),
-                    ),
+                    .child(self.render_header())
+                    .child(self.render_progress())
+                    .child(div().flex_1().min_h_0().child(body))
+                    .child(self.render_footer())
+                    .children(actions),
             )
     }
 }
@@ -166,17 +786,20 @@ impl Render for LauncherView {
 /// Registers UI key bindings; call once before opening the launcher window.
 pub fn init(cx: &mut App) {
     text_input::bind_keys(cx);
-    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some("AskoalaLauncher"))]);
-}
-
-/// Per-window settings chosen by the daemon.
-#[derive(Clone, Debug)]
-pub struct LauncherOptions {
-    /// Diagnostic label shown in the footer.
-    pub backend: SharedString,
-    /// The compositor blurs behind the window.
-    pub blurred: bool,
-    pub hide_on_focus_loss: bool,
+    let context = Some("AskoalaLauncher");
+    cx.bind_keys([
+        KeyBinding::new("escape", Dismiss, context),
+        KeyBinding::new("down", SelectNext, context),
+        KeyBinding::new("ctrl-n", SelectNext, context),
+        KeyBinding::new("up", SelectPrevious, context),
+        KeyBinding::new("ctrl-p", SelectPrevious, context),
+        KeyBinding::new("pagedown", PageDown, context),
+        KeyBinding::new("pageup", PageUp, context),
+        KeyBinding::new("enter", Confirm, context),
+        KeyBinding::new("ctrl-k", ToggleActions, context),
+        KeyBinding::new("tab", EnterCommand, context),
+        KeyBinding::new("ctrl-r", Refresh, context),
+    ]);
 }
 
 /// Opens a new launcher window with `request` applied and the input focused.
@@ -210,8 +833,7 @@ pub fn open_launcher_window(
         move |window, cx| {
             let view = cx.new(|cx| {
                 let mut view = LauncherView::new(&options, window, cx);
-                view.input.update(cx, |input, cx| input.set_text(query, cx));
-                view.apply_request(&request, cx);
+                view.start(&query, &request, cx);
                 view
             });
             view.read(cx).focus(window, cx);

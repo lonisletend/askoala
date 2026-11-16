@@ -2,6 +2,7 @@
 members = [
     "crates/askoala-app",
     "crates/askoala-core",
+    "crates/askoala-fake-providers",
     "crates/askoala-platform-linux",
     "crates/askoala-ui",
     "spikes/gpui-smoke",

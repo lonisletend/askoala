@@ -3,11 +3,12 @@ mod cli;
 mod dbus;
 mod doctor;
 
-use std::{cell::RefCell, process::ExitCode, rc::Rc, time::Duration};
+use std::{cell::RefCell, process::ExitCode, rc::Rc, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use askoala_core::{
     AppConfig, AppPaths, AppearanceMode, CommandRequest, Database, WindowStep, plan_window,
+    provider::ProviderSet,
 };
 use askoala_platform_linux::{
     GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, SUPERVISOR_ENV,
@@ -123,6 +124,8 @@ struct Daemon {
     blurred: bool,
     /// Requests are deferred while the supervised daemon takes over.
     handing_off: bool,
+    /// P2 fake providers; replaced by real plugins from P3/P4.
+    providers: Arc<ProviderSet>,
 }
 
 struct OpenWindow {
@@ -140,6 +143,10 @@ impl Daemon {
             query: SharedString::default(),
             blurred: false,
             handing_off: false,
+            providers: Arc::new(ProviderSet::new(
+                askoala_fake_providers::ROOT_COMMAND,
+                askoala_fake_providers::providers(),
+            )),
         }
     }
 
@@ -198,6 +205,7 @@ impl Daemon {
                     backend: backend.into(),
                     blurred: daemon.blurred,
                     hide_on_focus_loss: daemon.options.hide_on_focus_loss,
+                    providers: Arc::clone(&daemon.providers),
                 },
                 daemon.query.clone(),
             )
