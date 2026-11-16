@@ -1,0 +1,29 @@
+[package]
+name = "askoala-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "askoala"
+path = "src/main.rs"
+
+[dependencies]
+askoala-core = { path = "../askoala-core" }
+askoala-platform-linux = { path = "../askoala-platform-linux" }
+askoala-ui = { path = "../askoala-ui" }
+anyhow.workspace = true
+clap.workspace = true
+gpui.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

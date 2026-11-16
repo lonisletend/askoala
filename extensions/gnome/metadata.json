@@ -1,0 +1,7 @@
+{
+  "uuid": "askoala@askoala.io",
+  "name": "Askoala GNOME Platform Bridge",
+  "description": "Window and focus integration for Askoala on GNOME Wayland",
+  "shell-version": ["48"],
+  "version": 1
+}

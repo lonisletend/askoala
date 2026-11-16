@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.askoala.App
+Exec=/usr/bin/askoala daemon
+SystemdService=askoala.service

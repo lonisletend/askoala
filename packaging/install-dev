@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+readonly BIN_DIR="${HOME}/.local/bin"
+readonly SYSTEMD_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+readonly DBUS_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/dbus-1/services"
+readonly BIN_PATH="${BIN_DIR}/askoala"
+
+cd "$REPO_ROOT"
+cargo build -p askoala-app
+
+install -d -m 0755 "$BIN_DIR" "$SYSTEMD_DIR" "$DBUS_DIR"
+install -m 0755 target/debug/askoala "$BIN_PATH"
+sed "s|/usr/bin/askoala|${BIN_PATH}|g" \
+    packaging/systemd/askoala.service >"${SYSTEMD_DIR}/askoala.service"
+sed "s|/usr/bin/askoala|${BIN_PATH}|g" \
+    packaging/dbus/io.askoala.App.service >"${DBUS_DIR}/io.askoala.App.service"
+
+systemctl --user daemon-reload
+systemctl --user enable askoala.service
+
+printf 'Installed development binary: %s\n' "$BIN_PATH"
+printf 'Installed systemd unit: %s\n' "${SYSTEMD_DIR}/askoala.service"
+printf 'Installed D-Bus activation: %s\n' "${DBUS_DIR}/io.askoala.App.service"
+printf 'Run `askoala --toggle` to activate it, or log in again to test hidden startup.\n'

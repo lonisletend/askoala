@@ -2,7 +2,7 @@
 
 文档状态：执行中  
 最后更新：2026-08-05  
-总体状态：P0 已完成，下一步进入 P1
+总体状态：P0 已完成；P1 实现完成，等待 Fedora 42 GNOME Wayland 人工验收
 
 ## 1. 计划规则
 
@@ -20,7 +20,7 @@
 | 阶段 | 名称 | 预计工期 | 当前状态 | 主要产物 |
 | --- | --- | ---: | --- | --- |
 | P0 | 高风险技术验证 | 3-5 天 | 已完成 | GPUI/Wayland/GNOME spike 报告 |
-| P1 | 工程基础、单实例与平台桥接 | 1.5-2 周 | 待开始 | workspace、CLI、D-Bus、GNOME 窗口桥接 |
+| P1 | 工程基础、单实例与平台桥接 | 1.5-2 周 | 进行中 | workspace、CLI、D-Bus、GNOME 窗口桥接 |
 | P2 | UI 外壳与会话路由 | 1-2 周 | 待开始 | 可唤醒的输入、列表、明细、面板 |
 | P3 | 插件协议、SDK 与运行时 | 2 周 | 待开始 | 外部插件协议、监管、mock plugin |
 | P4 | launch 插件 | 1-2 周 | 待开始 | 应用/插件索引、搜索、启动、刷新 |
@@ -70,26 +70,26 @@ GNOME 平台桥接。
 
 任务：
 
-- [ ] 创建 Cargo workspace、crate 边界和统一 lint 配置。
-- [ ] 固定 GPUI 及基础依赖，记录 Fedora 构建依赖 `libxkbcommon-x11-devel`。
-- [ ] 建立错误类型、配置加载、XDG 目录和 tracing。
-- [ ] 实现 CLI 参数和稳定退出码。
-- [ ] 使用 `zbus` 实现 `io.askoala.App` 服务、客户端和单实例所有权。
-- [ ] 实现 show、hide、toggle、invoke 请求模型、串行化和冷启动排队。
-- [ ] 从 P0 spike 提炼正式 GNOME 扩展，保留无动画隐藏、恢复、居中、激活和
+- [x] 创建 Cargo workspace、crate 边界和统一 lint 配置。
+- [x] 固定 GPUI 及基础依赖，记录 Fedora 构建依赖 `libxkbcommon-x11-devel`。
+- [x] 建立错误类型、配置加载、XDG 目录和 tracing。
+- [x] 实现 CLI 参数和稳定退出码。
+- [x] 使用 `zbus` 实现 `io.askoala.App` 服务、客户端和单实例所有权。
+- [x] 实现 show、hide、toggle、invoke 请求模型、串行化和冷启动排队。
+- [x] 从 P0 spike 提炼正式 GNOME 扩展，保留无动画隐藏、恢复、居中、激活和
   默认失焦隐藏。
-- [ ] 定义 `io.askoala.Platform.Gnome` 协议、独立包版本、协议版本和 capability。
-- [ ] 实现 Rust Linux 平台 backend、D-Bus owner 监听、版本协商和状态诊断。
-- [ ] 实现窗口创建后的平台握手；扩展可用时进入单窗口常驻最小化模式。
-- [ ] 实现无闪现登录启动：扩展可用时首次映射即隐藏，扩展缺失时等待首次调用
+- [x] 定义 `io.askoala.Platform.Gnome` 协议、独立包版本、协议版本和 capability。
+- [x] 实现 Rust Linux 平台 backend、D-Bus owner 监听、版本协商和状态诊断。
+- [x] 实现窗口创建后的平台握手；扩展可用时进入单窗口常驻最小化模式。
+- [x] 实现无闪现登录启动：扩展可用时首次映射即隐藏，扩展缺失时等待首次调用
   再创建窗口。
-- [ ] 实现无扩展 fallback：隐藏时退出，后续调用由 D-Bus/systemd 重新激活。
-- [ ] 添加 systemd user unit 和 D-Bus activation 文件。
-- [ ] 建立 SQLite schema version 和迁移框架。
-- [ ] 配置基础 CI：format、clippy、unit test 和 build。
-- [ ] 实现 `askoala doctor`，报告 Wayland、Shell、扩展、协议、capability 和实际
+- [x] 实现无扩展 fallback：隐藏时退出，后续调用由 D-Bus/systemd 重新激活。
+- [x] 添加 systemd user unit 和 D-Bus activation 文件。
+- [x] 建立 SQLite schema version 和迁移框架。
+- [x] 配置基础 CI：format、clippy、unit test 和 build。
+- [x] 实现 `askoala doctor`，报告 Wayland、Shell、扩展、协议、capability 和实际
   窗口 backend。
-- [ ] 提供 GNOME 扩展开发打包、安装、升级和重新登录提示脚本。
+- [x] 提供 GNOME 扩展开发打包、安装、升级和重新登录提示脚本。
 
 验收门槛：重复启动不产生两个主进程；服务未运行时 CLI 能激活服务并在窗口就绪
 后执行首个请求；`askoala --toggle` 完整经过 CLI、主进程、平台 backend 和扩展，
@@ -264,13 +264,41 @@ cargo test --workspace --all-features
 | 分阶段计划 | 已完成 | 本文档 |
 | P0 技术验证 | 已完成 | 全部高风险桌面能力已通过或形成明确兼容策略 |
 | P0 后计划复核 | 已完成 | 平台桥接前移至 P1，P2/P6/P7/P8 边界已调整 |
+| P1 工程实现 | 已完成 | workspace、CLI/D-Bus、双 backend、doctor、CI 和安装脚本 |
+| P1 自动验证 | 已完成 | 19 个测试及 fallback/systemd/并发冷启动端到端检查通过 |
+| P1 实机验收 | 进行中 | 正式扩展首次安装需重新登录，清单见 `docs/p1-validation.md` |
 
-当前下一步：开始 P1 工程基础、单实例与平台桥接，建立正式 workspace、CLI、
-D-Bus 服务、GNOME 窗口扩展和两种窗口生命周期。
+当前下一步：按 `docs/p1-validation.md` 一次完成 Fedora 42 GNOME Wayland 人工
+验收；全部通过后关闭 P1 并进入 P2。
 
 ## 14. 进度日志
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
+
+### 2026-08-05（P1 实现完成，等待人工验收）
+
+- 阶段：P1 工程基础、单实例与平台桥接，状态保持“进行中”。
+- 完成：建立四个正式 crate、XDG/SQLite/config/tracing、CLI 和 `io.askoala.App`；
+  实现有界串行请求 broker、D-Bus/systemd 激活、GNOME 常驻与进程重启 fallback；
+  提炼包版本 1/协议版本 1 的正式 GNOME 扩展；实现 owner 监听、协议/capability
+  协商、断连重启、登录竞态二次探测、`doctor`、开发安装脚本和 Fedora 42 CI。
+- 验证：workspace fmt、严格 clippy、build、19 个 Rust 测试、GJS/脚本/扩展打包
+  全部通过；fallback 同 PID show/toggle/退出/再激活通过；systemd/D-Bus activation
+  通过；16 个并发冷启动请求全部成功且只有一个主进程和 D-Bus owner。
+- 决策：P1 最小 GPUI 仅用于验证请求与 backend，真实 input/result 留在 P2；扩展
+  首次安装的新 UUID 受 Shell 会话缓存限制，按既定设计要求重新登录后验收。
+- 阻塞：无开发阻塞；正式 GNOME backend 的登录无闪现、无动画隐藏、焦点、断连
+  fallback 和双显示器行为等待用户按 `docs/p1-validation.md` 统一实机反馈。
+
+### 2026-08-05（P1 启动）
+
+- 阶段：P1 工程基础、单实例与平台桥接，状态从“待开始”更新为“进行中”。
+- 完成：冻结应用和平台 D-Bus 标识、双窗口 lifecycle、扩展基础 capability 与
+  P1/P6 边界，开始 workspace 和正式平台实现。
+- 验证：分模块持续执行 format、严格 clippy 和 unit test。
+- 决策：GNOME backend 保持单 GPUI 窗口常驻；fallback 首次请求前不创建窗口，
+  hide 时退出并由下次 D-Bus/systemd 调用重新激活。
+- 阻塞：无。
 
 ### 2026-08-05（根据 P0 结论调整后续计划）
 

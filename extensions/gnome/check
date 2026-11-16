@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+bash -n "$SCRIPT_DIR/askoala-gnome" "$SCRIPT_DIR/install-dev"
+
+# GNOME Shell's resource imports only resolve inside the Shell process. Parse the
+# extension body with GJS here; packaging separately validates module metadata.
+gjs -c "
+const GLib = imports.gi.GLib;
+const [, bytes] = GLib.file_get_contents('${SCRIPT_DIR}/extension.js');
+const source = new TextDecoder()
+    .decode(bytes)
+    .replace(/^import .*;$/gm, '')
+    .replace('export default class ', 'class ');
+Reflect.parse(source);
+"
+
+cd "$SCRIPT_DIR"
+gnome-extensions pack --force
+unzip -p askoala@askoala.io.shell-extension.zip metadata.json | \
+    gjs -c "
+const GLib = imports.gi.GLib;
+const [, bytes] = GLib.file_get_contents('/dev/stdin');
+const metadata = JSON.parse(new TextDecoder().decode(bytes));
+if (metadata.uuid !== 'askoala@askoala.io' || metadata.version !== 1)
+    throw new Error('unexpected extension package metadata');
+"
+
+printf 'GNOME extension checks passed.\n'

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+readonly UUID='askoala@askoala.io'
+readonly PACKAGE="$SCRIPT_DIR/$UUID.shell-extension.zip"
+
+cd "$SCRIPT_DIR"
+gnome-extensions pack --force
+gnome-extensions install --force "$PACKAGE"
+
+printf 'Installed %s.\n' "$UUID"
+if gnome-extensions info "$UUID" >/dev/null 2>&1; then
+    gnome-extensions enable "$UUID"
+    gnome-extensions info "$UUID"
+else
+    printf 'GNOME Shell has not discovered the new UUID in this session.\n'
+    gjs -c "
+const Gio = imports.gi.Gio;
+const settings = new Gio.Settings({schema_id: 'org.gnome.shell'});
+const enabled = settings.get_strv('enabled-extensions');
+if (!enabled.includes('${UUID}')) {
+    enabled.push('${UUID}');
+    if (!settings.set_strv('enabled-extensions', enabled))
+        throw new Error('failed to update enabled-extensions');
+}
+" || true
+    gjs -c "
+const Gio = imports.gi.Gio;
+const settings = new Gio.Settings({schema_id: 'org.gnome.shell'});
+if (!settings.get_strv('enabled-extensions').includes('${UUID}'))
+    throw new Error('extension UUID was not persisted in enabled-extensions');
+"
+    printf 'Queued %s for enablement at the next login.\n' "$UUID"
+    printf 'Log out and back in once to load it.\n'
+fi
+printf 'After an upgrade, log out and back in if the reported version did not change.\n'

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly BUS_NAME='io.askoala.Platform.Gnome'
+readonly OBJECT_PATH='/io/askoala/Platform/Gnome'
+readonly INTERFACE='io.askoala.Platform.Gnome'
+readonly APP_ID='io.askoala.Askoala'
+
+usage() {
+    printf 'Usage: %s --ping|--capabilities|--register|--show|--hide|--toggle|--state|--auto-hide|--no-auto-hide\n' "$0" >&2
+    exit 2
+}
+
+[[ $# -eq 1 ]] || usage
+case "$1" in
+    --ping) method='Ping'; args=() ;;
+    --capabilities) method='GetCapabilities'; args=() ;;
+    --register) method='RegisterWindow'; args=("$APP_ID" true true) ;;
+    --show) method='ShowWindow'; args=("$APP_ID") ;;
+    --hide) method='HideWindow'; args=("$APP_ID") ;;
+    --toggle) method='ToggleWindow'; args=("$APP_ID") ;;
+    --state) method='GetWindowState'; args=("$APP_ID") ;;
+    --auto-hide) method='SetHideOnFocusLoss'; args=(true) ;;
+    --no-auto-hide) method='SetHideOnFocusLoss'; args=(false) ;;
+    *) usage ;;
+esac
+
+exec gdbus call --session --dest "$BUS_NAME" \
+    --object-path "$OBJECT_PATH" --method "$INTERFACE.$method" "${args[@]}"

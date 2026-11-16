@@ -1,0 +1,13 @@
+[Unit]
+Description=Askoala launcher
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=io.askoala.App
+ExecStart=/usr/bin/askoala daemon
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
