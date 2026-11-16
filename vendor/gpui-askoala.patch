@@ -1,0 +1,16 @@
+diff -ru a/src/platform/linux/wayland/client.rs b/src/platform/linux/wayland/client.rs
+--- a/src/platform/linux/wayland/client.rs	2006-07-24 09:21:28.000000000 +0800
++++ b/src/platform/linux/wayland/client.rs	2026-11-15 18:07:25.629335172 +0800
+@@ -384,9 +384,9 @@
+         {
+             state.keyboard_focused_window = Some(window);
+         }
+-        if state.windows.is_empty() {
+-            state.common.signal.stop();
+-        }
++        // Askoala patch: keep the event loop alive without windows. The
++        // launcher unmaps its window on hide and opens a new one on show;
++        // App::quit still stops the loop. See vendor/README.md.
+     }
+ }
+ 

@@ -3,26 +3,31 @@ mod cli;
 mod dbus;
 mod doctor;
 
-use std::{
-    process::ExitCode,
-    sync::mpsc::{Receiver, TryRecvError},
-    time::Duration,
-};
+use std::{cell::RefCell, process::ExitCode, rc::Rc, time::Duration};
 
 use anyhow::{Context as _, Result};
-use askoala_core::{AppConfig, AppPaths, CommandRequest, Database, WindowAction};
-use askoala_platform_linux::{CompositorWindowState, GnomePlatform, LinuxPlatform};
-use askoala_ui::{APP_ID, LauncherView, open_launcher_window};
+use askoala_core::{
+    AppConfig, AppPaths, AppearanceMode, CommandRequest, Database, WindowStep, plan_window,
+};
+use askoala_platform_linux::{
+    GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, SUPERVISOR_ENV,
+    WINDOW_STYLE_CAPABILITY, watch_extension,
+};
+use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
-use gpui::{App, Application, Timer, WindowHandle};
+use futures::StreamExt;
+use gpui::{App, Application, AsyncApp, SharedString, Subscription, Timer, WindowHandle};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use broker::CommandResponse;
+use broker::{CommandBroker, CommandEnvelope, CommandResponse, DaemonEvent};
 use cli::{Cli, Operation};
 
 const EXIT_RUNTIME_ERROR: u8 = 10;
 const EXIT_REQUEST_REJECTED: u8 = 11;
+/// How long an unsupervised daemon waits for the supervised one to replace it.
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     init_tracing();
@@ -52,6 +57,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DaemonOptions {
+    hide_on_focus_loss: bool,
+    clear_query_on_hide: bool,
+    appearance: AppearanceMode,
+    /// Started by the GNOME extension, which keeps the window out of the
+    /// window list. Only such a daemon may replace another one.
+    supervised: bool,
+}
+
 fn run_daemon() -> Result<ExitCode> {
     let paths = AppPaths::discover().context("failed to initialize XDG paths")?;
     let config = AppConfig::load_or_create(&paths).context("failed to load configuration")?;
@@ -60,284 +75,225 @@ fn run_daemon() -> Result<ExitCode> {
         schema_version = database.schema_version(),
         "application state initialized"
     );
+    let options = DaemonOptions {
+        hide_on_focus_loss: config.window.hide_on_focus_loss,
+        clear_query_on_hide: config.window.clear_query_on_hide,
+        appearance: config.appearance.mode,
+        supervised: std::env::var(SUPERVISOR_ENV).is_ok_and(|value| value == GNOME_SUPERVISOR),
+    };
 
-    let receiver = dbus::start_server()?;
-    let platform = LinuxPlatform::detect();
-    let status = platform.status();
-    info!(?status.backend, detail = %status.detail, "selected Linux window backend");
+    let (broker, mut events) = CommandBroker::new();
+    dbus::start_server(options.supervised, broker.clone())?;
+    let watcher = broker.clone();
+    watch_extension(move || watcher.notify(DaemonEvent::ExtensionAppeared));
+    info!(supervised = options.supervised, "daemon ready");
 
-    match platform {
-        LinuxPlatform::Gnome(platform) => {
-            match register_gnome_window(&platform, config.window.hide_on_focus_loss) {
-                Ok(()) => run_gnome_daemon(receiver, platform, None),
-                Err(error) => {
-                    warn!(error = ?error, "GNOME registration failed; using fallback backend");
-                    run_fallback_daemon(
-                        receiver,
-                        error.to_string(),
-                        config.window.hide_on_focus_loss,
-                    )?;
+    Application::new().run(move |cx: &mut App| {
+        askoala_ui::init(cx);
+        let daemon = Rc::new(RefCell::new(Daemon::new(options)));
+        Daemon::attach_extension(&daemon, cx);
+        cx.spawn(async move |cx| {
+            while let Some(event) = events.next().await {
+                let daemon = daemon.clone();
+                let handled = cx.update(|cx| match event {
+                    DaemonEvent::Command(command) => Daemon::handle(&daemon, command, cx),
+                    DaemonEvent::ExtensionAppeared => Daemon::attach_extension(&daemon, cx),
+                });
+                if handled.is_err() {
+                    break;
                 }
             }
-        }
-        LinuxPlatform::ProcessRestart { reason } => {
-            run_fallback_daemon(receiver, reason, config.window.hide_on_focus_loss)?;
-        }
-    }
+        })
+        .detach();
+    });
 
     info!("daemon stopped");
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_gnome_daemon(
-    receiver: Receiver<broker::CommandEnvelope>,
-    platform: GnomePlatform,
-    first_command: Option<broker::CommandEnvelope>,
-) {
-    Application::new().run(move |cx: &mut App| {
-        let window = match open_launcher_window(cx, "GNOME Shell platform backend", false) {
-            Ok(window) => window,
+/// GPUI-thread state. At most one launcher window exists: hiding destroys it
+/// so the compositor forgets it, and showing opens a new one, which GNOME
+/// focuses without an activation token (docs/design.md section 4.3).
+struct Daemon {
+    options: DaemonOptions,
+    window: Option<OpenWindow>,
+    /// Query restored into the next window unless `clear_query_on_hide`.
+    query: SharedString,
+    /// The GNOME extension blurs behind new windows.
+    blurred: bool,
+    /// Requests are deferred while the supervised daemon takes over.
+    handing_off: bool,
+}
+
+struct OpenWindow {
+    handle: WindowHandle<LauncherView>,
+    _events: Subscription,
+}
+
+type SharedDaemon = Rc<RefCell<Daemon>>;
+
+impl Daemon {
+    fn new(options: DaemonOptions) -> Self {
+        Self {
+            options,
+            window: None,
+            query: SharedString::default(),
+            blurred: false,
+            handing_off: false,
+        }
+    }
+
+    fn handle(daemon: &SharedDaemon, command: CommandEnvelope, cx: &mut App) {
+        if daemon.borrow().handing_off {
+            command.respond(CommandResponse::restart_required(
+                "handing over to the GNOME-supervised daemon",
+            ));
+            return;
+        }
+        let handle = daemon.borrow().window.as_ref().map(|window| window.handle);
+        let response = match plan_window(command.request.action, handle.is_some()) {
+            WindowStep::Open => match Self::open(daemon, &command.request, cx) {
+                Ok(()) => CommandResponse::accepted("visible"),
+                Err(error) => {
+                    error!(error = ?error, "failed to open launcher window");
+                    CommandResponse::rejected(format!("failed to open window: {error:#}"))
+                }
+            },
+            WindowStep::Refocus => {
+                let request = command.request.clone();
+                let updated = handle.map(|handle| {
+                    handle.update(cx, |view, window, cx| {
+                        view.apply_request(&request, cx);
+                        view.focus(window, cx);
+                        window.activate_window();
+                    })
+                });
+                if let Some(Ok(())) = updated {
+                    CommandResponse::accepted("visible")
+                } else {
+                    // The window vanished underneath us; forget it and retry.
+                    daemon.borrow_mut().window = None;
+                    return Self::handle(daemon, command, cx);
+                }
+            }
+            WindowStep::Close => {
+                Self::close(daemon, cx);
+                CommandResponse::accepted("hidden")
+            }
+            WindowStep::Nothing => CommandResponse::accepted("hidden"),
+        };
+        command.respond(response);
+    }
+
+    fn open(daemon: &SharedDaemon, request: &CommandRequest, cx: &mut App) -> Result<()> {
+        let (window_options, query) = {
+            let daemon = daemon.borrow();
+            let backend = if daemon.options.supervised {
+                "GNOME extension supervised"
+            } else {
+                "unsupervised"
+            };
+            (
+                LauncherOptions {
+                    backend: backend.into(),
+                    blurred: daemon.blurred,
+                    hide_on_focus_loss: daemon.options.hide_on_focus_loss,
+                },
+                daemon.query.clone(),
+            )
+        };
+        let handle = open_launcher_window(cx, window_options, query, request)?;
+        let view = handle
+            .entity(cx)
+            .context("launcher window closed while opening")?;
+        let weak = Rc::downgrade(daemon);
+        let events = cx.subscribe(&view, move |_view, event: &LauncherEvent, cx| {
+            if let Some(daemon) = weak.upgrade() {
+                info!(?event, "launcher window dismissed");
+                Self::close(&daemon, cx);
+            }
+        });
+        daemon.borrow_mut().window = Some(OpenWindow {
+            handle,
+            _events: events,
+        });
+        Ok(())
+    }
+
+    fn close(daemon: &SharedDaemon, cx: &mut App) {
+        let Some(window) = daemon.borrow_mut().window.take() else {
+            return;
+        };
+        let clear = daemon.borrow().options.clear_query_on_hide;
+        let query = window
+            .handle
+            .update(cx, |view, window, cx| {
+                let query = view.query(cx);
+                window.remove_window();
+                query
+            })
+            .unwrap_or_default();
+        daemon.borrow_mut().query = if clear {
+            SharedString::default()
+        } else {
+            query
+        };
+    }
+
+    /// Applies window styling and, for an unsupervised daemon, hands over to
+    /// a supervised one. Runs at startup and whenever the extension appears.
+    fn attach_extension(daemon: &SharedDaemon, cx: &mut App) {
+        let extension = match GnomeExtension::connect() {
+            Ok(extension) => extension,
             Err(error) => {
-                error!(error = ?error, "failed to create launcher window");
-                reject_pending_commands(&receiver, &format!("failed to create window: {error:#}"));
-                cx.quit();
+                info!(%error, "GNOME extension unavailable; running without it");
+                daemon.borrow_mut().blurred = false;
                 return;
             }
         };
+        let appearance = daemon.borrow().options.appearance;
+        daemon.borrow_mut().blurred = configure_windows(&extension, appearance);
 
-        cx.spawn(async move |cx| {
-            // Give Mutter time to create and initially minimize the registered surface.
-            Timer::after(Duration::from_millis(150)).await;
-            let mut pending = first_command;
-            loop {
-                let command = match pending.take() {
-                    Some(command) => command,
-                    None => match receiver.try_recv() {
-                        Ok(command) => command,
-                        Err(TryRecvError::Empty) => {
-                            Timer::after(Duration::from_millis(16)).await;
-                            continue;
-                        }
-                        Err(TryRecvError::Disconnected) => break,
-                    },
-                };
-
-                let should_quit = cx
-                    .update(|cx| handle_gnome_command(command, &window, &platform, cx))
-                    .unwrap_or(true);
-                if should_quit {
-                    break;
-                }
-            }
-        })
-        .detach();
-    });
-}
-
-fn run_fallback_daemon(
-    receiver: Receiver<broker::CommandEnvelope>,
-    reason: String,
-    hide_on_focus_loss: bool,
-) -> Result<()> {
-    let first_command = receiver
-        .recv()
-        .context("application command queue closed before the first request")?;
-    if first_command.request.action == WindowAction::Hide {
-        first_command.respond(CommandResponse::accepted("exiting"));
-        return Ok(());
-    }
-
-    if let LinuxPlatform::Gnome(platform) = LinuxPlatform::detect() {
-        match register_gnome_window(&platform, hide_on_focus_loss) {
-            Ok(()) => {
-                info!("GNOME platform became ready before the first window request");
-                run_gnome_daemon(receiver, platform, Some(first_command));
-                return Ok(());
-            }
-            Err(error) => {
-                warn!(error = ?error, "late GNOME registration failed; keeping fallback backend");
-            }
-        }
-    }
-
-    Application::new().run(move |cx: &mut App| {
-        let window =
-            match open_launcher_window(cx, format!("process restart fallback: {reason}"), true) {
-                Ok(window) => window,
-                Err(error) => {
-                    first_command.respond(CommandResponse::rejected(format!(
-                        "failed to create window: {error:#}"
-                    )));
-                    cx.quit();
-                    return;
-                }
-            };
-
-        if let Err(error) = apply_and_focus(&window, &first_command.request, cx) {
-            first_command.respond(CommandResponse::rejected(error));
-            cx.quit();
+        let supervised = daemon.borrow().options.supervised;
+        if supervised || !extension.has_capability(LAUNCHER_SUPERVISOR_CAPABILITY) {
             return;
         }
-        first_command.respond(CommandResponse::accepted("visible"));
-
-        cx.spawn(async move |cx| {
-            loop {
-                let command = match receiver.try_recv() {
-                    Ok(command) => command,
-                    Err(TryRecvError::Empty) => {
-                        Timer::after(Duration::from_millis(16)).await;
-                        continue;
+        match extension.ensure_launcher() {
+            Ok(true) => {
+                info!("handing over to the daemon supervised by the GNOME extension");
+                Self::close(daemon, cx);
+                daemon.borrow_mut().handing_off = true;
+                // Success ends this process from dbus::hold_connection.
+                let weak = Rc::downgrade(daemon);
+                cx.spawn(async move |_cx: &mut AsyncApp| {
+                    Timer::after(HANDOFF_TIMEOUT).await;
+                    if let Some(daemon) = weak.upgrade() {
+                        warn!("supervised daemon did not take over; staying unsupervised");
+                        daemon.borrow_mut().handing_off = false;
                     }
-                    Err(TryRecvError::Disconnected) => break,
-                };
-
-                let should_quit = cx
-                    .update(|cx| handle_fallback_command(command, &window, cx))
-                    .unwrap_or(true);
-                if should_quit {
-                    break;
-                }
+                })
+                .detach();
             }
-        })
-        .detach();
-    });
-    Ok(())
+            Ok(false) => warn!("GNOME extension could not start a supervised daemon"),
+            Err(error) => warn!(error = ?error, "failed to request a supervised daemon"),
+        }
+    }
 }
 
-fn register_gnome_window(platform: &GnomePlatform, hide_on_focus_loss: bool) -> Result<()> {
-    let registered = platform
-        .register_window(APP_ID, true, hide_on_focus_loss)
-        .context("failed to register the GPUI window with the GNOME platform")?;
-    if !registered {
-        anyhow::bail!("GNOME platform rejected the GPUI window registration");
-    }
-    Ok(())
-}
-
-fn handle_gnome_command(
-    command: broker::CommandEnvelope,
-    window: &WindowHandle<LauncherView>,
-    platform: &GnomePlatform,
-    cx: &mut App,
-) -> bool {
-    if !platform.status().available {
-        command.respond(CommandResponse::restart_required(
-            "GNOME platform extension disconnected",
-        ));
-        cx.quit();
-        return true;
-    }
-
-    if command.request.action != WindowAction::Hide
-        && let Err(error) = apply_request(window, &command.request, cx)
-    {
-        command.respond(CommandResponse::rejected(error));
+/// Tells the extension how to style new windows; returns whether blur is on.
+fn configure_windows(extension: &GnomeExtension, mode: AppearanceMode) -> bool {
+    if !extension.has_capability(WINDOW_STYLE_CAPABILITY) {
+        if mode == AppearanceMode::Blur {
+            warn!("appearance.mode is blur but the GNOME extension lacks window-style-v1");
+        }
         return false;
     }
-
-    let operation = match command.request.action {
-        WindowAction::Show | WindowAction::Invoke => platform.show_window(APP_ID),
-        WindowAction::Hide => platform.hide_window(APP_ID),
-        WindowAction::Toggle => platform.toggle_window(APP_ID),
-    };
-    match operation {
-        Ok(false) => {
-            command.respond(CommandResponse::rejected(
-                "GNOME platform could not find the Askoala window",
-            ));
+    match extension.configure_windows(APP_ID, mode.wants_blur()) {
+        Ok(applied) => applied && mode.wants_blur(),
+        Err(error) => {
+            warn!(error = ?error, "failed to configure launcher windows");
             false
         }
-        Ok(true) => match platform.window_state(APP_ID) {
-            Ok(state) => {
-                if state == CompositorWindowState::Visible
-                    && let Err(error) = focus_window(window, cx)
-                {
-                    command.respond(CommandResponse::rejected(error));
-                    return false;
-                }
-                command.respond(CommandResponse::accepted(compositor_state_name(state)));
-                false
-            }
-            Err(error) => restart_after_platform_error(command, error, cx),
-        },
-        Err(error) => restart_after_platform_error(command, error, cx),
-    }
-}
-
-fn handle_fallback_command(
-    command: broker::CommandEnvelope,
-    window: &WindowHandle<LauncherView>,
-    cx: &mut App,
-) -> bool {
-    match command.request.action {
-        WindowAction::Hide | WindowAction::Toggle => {
-            command.respond(CommandResponse::accepted("exiting"));
-            cx.quit();
-            true
-        }
-        WindowAction::Show | WindowAction::Invoke => {
-            match apply_and_focus(window, &command.request, cx) {
-                Ok(()) => command.respond(CommandResponse::accepted("visible")),
-                Err(error) => command.respond(CommandResponse::rejected(error)),
-            }
-            false
-        }
-    }
-}
-
-fn restart_after_platform_error(
-    command: broker::CommandEnvelope,
-    error: impl std::fmt::Display,
-    cx: &mut App,
-) -> bool {
-    command.respond(CommandResponse::restart_required(format!(
-        "GNOME platform became unavailable: {error}"
-    )));
-    cx.quit();
-    true
-}
-
-fn apply_and_focus(
-    window: &WindowHandle<LauncherView>,
-    request: &CommandRequest,
-    cx: &mut App,
-) -> Result<(), String> {
-    apply_request(window, request, cx)?;
-    focus_window(window, cx)
-}
-
-fn apply_request(
-    window: &WindowHandle<LauncherView>,
-    request: &CommandRequest,
-    cx: &mut App,
-) -> Result<(), String> {
-    window
-        .update(cx, |view, _window, cx| view.apply_request(request, cx))
-        .map_err(|error| format!("failed to update launcher request: {error:#}"))
-}
-
-fn focus_window(window: &WindowHandle<LauncherView>, cx: &mut App) -> Result<(), String> {
-    window
-        .update(cx, |view, window, _cx| {
-            view.focus(window);
-            window.activate_window();
-        })
-        .map_err(|error| format!("failed to focus launcher window: {error:#}"))?;
-    cx.activate(true);
-    Ok(())
-}
-
-fn compositor_state_name(state: CompositorWindowState) -> &'static str {
-    match state {
-        CompositorWindowState::Missing => "missing",
-        CompositorWindowState::Minimized => "minimized",
-        CompositorWindowState::Visible => "visible",
-    }
-}
-
-fn reject_pending_commands(receiver: &Receiver<broker::CommandEnvelope>, message: &str) {
-    while let Ok(command) = receiver.try_recv() {
-        command.respond(CommandResponse::rejected(message));
     }
 }
 
@@ -349,5 +305,3 @@ fn init_tracing() {
         .with_target(true)
         .try_init();
 }
-
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);

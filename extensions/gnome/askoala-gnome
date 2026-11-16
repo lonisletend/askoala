@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly BUS_NAME='io.askoala.Platform.Gnome'
-readonly OBJECT_PATH='/io/askoala/Platform/Gnome'
-readonly INTERFACE='io.askoala.Platform.Gnome'
-readonly APP_ID='io.askoala.Askoala'
+readonly BUS_NAME='com.lonestack.askoala.Platform.Gnome'
+readonly OBJECT_PATH='/com/lonestack/askoala/Platform/Gnome'
+readonly INTERFACE='com.lonestack.askoala.Platform.Gnome'
+readonly APP_ID='com.lonestack.askoala'
 
 usage() {
-    printf 'Usage: %s --ping|--capabilities|--register|--show|--hide|--toggle|--state|--auto-hide|--no-auto-hide\n' "$0" >&2
+    printf 'Usage: %s --ping|--capabilities|--launcher-state|--ensure-launcher\n' "$0" >&2
     exit 2
 }
 
@@ -15,13 +15,8 @@ usage() {
 case "$1" in
     --ping) method='Ping'; args=() ;;
     --capabilities) method='GetCapabilities'; args=() ;;
-    --register) method='RegisterWindow'; args=("$APP_ID" true true) ;;
-    --show) method='ShowWindow'; args=("$APP_ID") ;;
-    --hide) method='HideWindow'; args=("$APP_ID") ;;
-    --toggle) method='ToggleWindow'; args=("$APP_ID") ;;
-    --state) method='GetWindowState'; args=("$APP_ID") ;;
-    --auto-hide) method='SetHideOnFocusLoss'; args=(true) ;;
-    --no-auto-hide) method='SetHideOnFocusLoss'; args=(false) ;;
+    --launcher-state) method='GetLauncherState'; args=("$APP_ID") ;;
+    --ensure-launcher) method='EnsureLauncher'; args=() ;;
     *) usage ;;
 esac
 

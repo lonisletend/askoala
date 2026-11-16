@@ -1,28 +1,34 @@
 # GNOME platform bridge
 
-This GNOME 48 extension is Askoala's production window-control backend for
-Fedora 42 Wayland. Package version and D-Bus protocol version are independent.
+Optional GNOME 48 extension for Askoala on Fedora 42 Wayland. The daemon works
+without it; the window lifecycle never goes through the extension. Package
+version and D-Bus protocol version are independent.
 
-P1 protocol:
+Protocol 2:
 
-- bus: `io.askoala.Platform.Gnome`;
-- object: `/io/askoala/Platform/Gnome`;
-- protocol version: 1;
-- capabilities: `window-control-v1`, `focus-policy-v1`.
+- bus and interface: `com.lonestack.askoala.Platform.Gnome`;
+- object: `/com/lonestack/askoala/Platform/Gnome`;
+- `launcher-supervisor-v1`: `EnsureLauncher()`, `GetLauncherState(app_id)`.
+  The extension spawns the daemon through `Meta.WaylandClient`, the only way
+  GNOME lets a window be hidden from the Dock, Alt+Tab and the overview, and
+  marks each new daemon window once at creation;
+- `window-style-v1`: `ConfigureWindows(app_id, blur)` centers new windows on
+  the current monitor and optionally adds `Shell.BlurEffect`.
 
-Install a development build:
+The extension never shows, hides or minimizes the window: Mutter refuses to
+minimize skip-taskbar windows, and toggling list state per hide crashed
+gnome-shell in package version 4.
+
+Install a development build, then log out and back in:
 
 ```bash
 extensions/gnome/install-dev
 ```
 
-GNOME Shell caches extension modules for the session. Log out and back in when
-disable/enable does not load the newly installed package version.
-
-After installation, inspect the protocol with:
+Inspect it with:
 
 ```bash
-extensions/gnome/askoala-gnome --ping
 extensions/gnome/askoala-gnome --capabilities
-extensions/gnome/askoala-gnome --state
+extensions/gnome/askoala-gnome --launcher-state
+journalctl --user -t askoala -f
 ```

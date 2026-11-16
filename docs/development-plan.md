@@ -1,8 +1,8 @@
 # Askoala 分阶段开发计划
 
 文档状态：执行中  
-最后更新：2026-08-05  
-总体状态：P0 已完成；P1 实现完成，等待 Fedora 42 GNOME Wayland 人工验收
+最后更新：2026-11-15  
+总体状态：P0、P1 已完成，下一步进入 P2
 
 ## 1. 计划规则
 
@@ -20,7 +20,7 @@
 | 阶段 | 名称 | 预计工期 | 当前状态 | 主要产物 |
 | --- | --- | ---: | --- | --- |
 | P0 | 高风险技术验证 | 3-5 天 | 已完成 | GPUI/Wayland/GNOME spike 报告 |
-| P1 | 工程基础、单实例与平台桥接 | 1.5-2 周 | 进行中 | workspace、CLI、D-Bus、GNOME 窗口桥接 |
+| P1 | 工程基础、单实例与平台桥接 | 1.5-2 周 | 已完成 | workspace、CLI、D-Bus、GNOME 窗口桥接 |
 | P2 | UI 外壳与会话路由 | 1-2 周 | 待开始 | 可唤醒的输入、列表、明细、面板 |
 | P3 | 插件协议、SDK 与运行时 | 2 周 | 待开始 | 外部插件协议、监管、mock plugin |
 | P4 | launch 插件 | 1-2 周 | 待开始 | 应用/插件索引、搜索、启动、刷新 |
@@ -74,11 +74,11 @@ GNOME 平台桥接。
 - [x] 固定 GPUI 及基础依赖，记录 Fedora 构建依赖 `libxkbcommon-x11-devel`。
 - [x] 建立错误类型、配置加载、XDG 目录和 tracing。
 - [x] 实现 CLI 参数和稳定退出码。
-- [x] 使用 `zbus` 实现 `io.askoala.App` 服务、客户端和单实例所有权。
+- [x] 使用 `zbus` 实现 `com.lonestack.askoala.App` 服务、客户端和单实例所有权。
 - [x] 实现 show、hide、toggle、invoke 请求模型、串行化和冷启动排队。
 - [x] 从 P0 spike 提炼正式 GNOME 扩展，保留无动画隐藏、恢复、居中、激活和
   默认失焦隐藏。
-- [x] 定义 `io.askoala.Platform.Gnome` 协议、独立包版本、协议版本和 capability。
+- [x] 定义 `com.lonestack.askoala.Platform.Gnome` 协议、独立包版本、协议版本和 capability。
 - [x] 实现 Rust Linux 平台 backend、D-Bus owner 监听、版本协商和状态诊断。
 - [x] 实现窗口创建后的平台握手；扩展可用时进入单窗口常驻最小化模式。
 - [x] 实现无闪现登录启动：扩展可用时首次映射即隐藏，扩展缺失时等待首次调用
@@ -189,11 +189,11 @@ Desktop Entry 后索引会更新；常见规模查询 P95 低于 50 ms。
 - [ ] 实现文本历史数据库、去重、排序、搜索和删除。
 - [ ] 实现最大条数、保留期、大小限制、暂停和清空。
 - [ ] 实现 clipboard backend trait 和 copy-only fallback。
-- [ ] 在 P1 正式扩展协议上增加 clipboard、paste 和 blur capability。
+- [ ] 在 P1 正式扩展协议上增加 clipboard 和 paste capability（blur 已于 2026-11-10 提前加入）。
 - [ ] 监听 selection 变化并避免捕获 Askoala 自己的重复写入。
 - [ ] 记录唤醒前焦点并验证隐藏后恢复目标窗口。
 - [ ] 实现自动粘贴、超时和失败回退。
-- [ ] 实现真实 blur 的启用、关闭和版本不兼容回退。
+- [ ] 实现真实 blur 的启用、关闭和版本不兼容回退（启用/关闭与 capability 回退已提前实现，待实机验收）。
 - [ ] 把 clipboard、paste 和 blur capability 状态加入 `askoala doctor` 和 plugin
   面板。
 - [ ] 测试文本编辑器、浏览器、终端和 GTK 应用间的复制粘贴。
@@ -265,15 +265,108 @@ cargo test --workspace --all-features
 | P0 技术验证 | 已完成 | 全部高风险桌面能力已通过或形成明确兼容策略 |
 | P0 后计划复核 | 已完成 | 平台桥接前移至 P1，P2/P6/P7/P8 边界已调整 |
 | P1 工程实现 | 已完成 | workspace、CLI/D-Bus、双 backend、doctor、CI 和安装脚本 |
-| P1 自动验证 | 已完成 | 19 个测试及 fallback/systemd/并发冷启动端到端检查通过 |
-| P1 实机验收 | 进行中 | 正式扩展首次安装需重新登录，清单见 `docs/p1-validation.md` |
+| P1 自动验证 | 已完成 | 21 个测试及 fallback/systemd/并发冷启动端到端检查通过 |
+| P1 实机验收 | 已完成 | 19 项全部通过，记录见 `docs/p1-validation.md` |
 
-当前下一步：按 `docs/p1-validation.md` 一次完成 Fedora 42 GNOME Wayland 人工
-验收；全部通过后关闭 P1 并进入 P2。
+当前下一步：开始 P2 UI 外壳与会话路由。查询输入框已在 P1 验收中提前引入，P2
+从结果列表、明细/面板、状态和键盘导航开始。
 
 ## 14. 进度日志
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
+
+### 2026-11-15（窗口生命周期改为销毁/新建）
+
+- 阶段：P1 已完成后的架构修正，P2 待开始。
+- 背景：扩展 v4 崩溃后暂停开发，调研同类项目（`docs/research-wayland-launchers.md`）
+  与 `spikes/remap-spike` 验证表明：主流启动器隐藏即销毁窗口，新窗口无需 token
+  即获得焦点，隐藏期间不进 Dock；GPUI 只需去掉“最后一个窗口关闭即退出事件循环”。
+- 完成：`vendor/gpui` 固定一行补丁；daemon 改为单一常驻模式，等待事件队列而非
+  16 ms 轮询，失焦和 Esc 由 GPUI 侧处理；删除最小化、`RegisterWindow`、启动即
+  隐藏和进程重启 fallback。扩展 v6（协议 2）只保留监管 daemon、创建时排除出窗口
+  列表、居中和模糊；daemon 监听扩展上线并移交给受监管实例。
+- 验证：fmt、严格 clippy、20 个测试、扩展检查通过；锁屏状态下命令链路与 60 次
+  toggle 通过。2026-11-17 重新登录后 3.10 全部复验通过：220 次 toggle 无 gnome-shell
+  错误且开销不累积，崩溃重启、扩展禁用/启用移交、空闲零 CPU 均正常。
+
+### 2026-11-10（v4 导致 gnome-shell 崩溃，撤销 Dock 隐藏）
+
+- 阶段：P1 已完成后的增强，P2 待开始。
+- 问题：用户快速连按 toggle 快捷键后 gnome-shell CPU 飙高并 SIGABRT 崩溃，会话
+  注销。abrt 与 journal 确认由扩展 v4 的 `_minimize` 引起：每次 hide 临时切换
+  skip-taskbar，触发 Shell 概览 `Workspace._doAddWindow` 增删窗口克隆并泄漏；
+  50 次 toggle 累积约 13 万条 JS 错误，最终 `g_binding_constructed: assertion
+  failed (source != NULL)`。
+- 完成：扩展 v5 移除 `hide_from_window_list` 与列表切换，恢复已验收的最小化隐藏；
+  保留 daemon 监管与 blur。Dock 隐藏暂缓，限制和备选方案记录在 `docs/design.md`。
+- 验证：扩展检查通过；需重新登录加载 v5 后复核。
+
+### 2026-11-10（修复受监管窗口无法隐藏）
+
+- 阶段：P1 已完成后的增强，P2 待开始。
+- 问题：扩展 v3 重新登录后 `window.list=hidden` 生效，但窗口登录即显示且无法
+  隐藏。gnome-shell 日志为 `cannot be minimized, but something tried anyways`：
+  Mutter 48 对 skip-taskbar 窗口清除 `has_minimize_func` 并拒绝最小化。
+- 完成：扩展 v4 最小化前临时恢复窗口列表项、完成后再隐藏，并按真实状态上报；
+  daemon 在 hide 后窗口仍可见时拒绝请求，不再误报成功。
+- 验证：fmt、严格 clippy、22 个测试、扩展检查通过；需重新登录加载 v4 后实机复核。
+
+### 2026-11-10（扩展监管 daemon 与提前加入 blur）
+
+- 阶段：P1 已完成后的增强，P2 待开始。
+- 完成：扩展包版本 3 新增 `launcher-supervisor-v1`，通过 `Meta.WaylandClient`
+  启动并监管 daemon，并对其窗口调用 `hide_from_window_list`，使 Askoala 不再出现
+  在 Dock、Alt+Tab 和概览；D-Bus 名称改为受监管实例可替换其他实例；systemd unit
+  去掉登录自启，仅服务 D-Bus 激活。从 P6 提前加入 `blur-v1` 与
+  `appearance.mode` 配置；面板铺满窗口，模糊/半透明分别使用 0.55/0.88 alpha；
+  `doctor` 报告外观模式、模糊状态和 daemon 是否受监管。
+- 验证：fmt、严格 clippy、22 个测试、扩展检查通过；实机验证受监管实例接管名称后
+  原实例退出、重复 daemon 退出码 10、无扩展 fallback 正常。
+- 决策：纯 GPUI 在 GNOME 上只能半透明，无法真实模糊或隐藏窗口列表项，扩展保留。
+- 阻塞：扩展 v3 需重新登录加载，之后验证 Dock 隐藏、模糊效果和监管重启。
+
+### 2026-11-10（标识迁移到 askoala.lonestack.com）
+
+- 阶段：P1 已完成后的命名调整，P2 待开始。
+- 完成：反向域名标识由 `io.askoala` 改为用户拥有域名 `askoala.lonestack.com`
+  对应的 `com.lonestack.askoala`：app ID `com.lonestack.askoala`，D-Bus
+  `com.lonestack.askoala.App` 与 `com.lonestack.askoala.Platform.Gnome`，扩展 UUID
+  `askoala@askoala.lonestack.com`；开发安装脚本自动移除旧 D-Bus 激活文件和旧扩展。
+- 验证：fmt、严格 clippy、21 个测试和扩展检查通过；新名下 fallback 的 D-Bus
+  激活、show、hide 后退出正常，旧名已不可激活。
+- 决策：P0 spike 和历史日志保留原标识。
+- 阻塞：新扩展 UUID 需重新登录加载，之后复核 GNOME backend 常驻链路。
+
+### 2026-11-10（P1 验收通过，阶段完成）
+
+- 阶段：P1 工程基础、单实例与平台桥接，从“进行中”更新为“已完成”。
+- 完成：窗口焦点反馈排查确认 compositor 焦点正常，缺失的是可编辑元素；将 P0
+  `TextInput` 移入 `askoala-ui` 作为查询输入框，show/toggle 后聚焦。
+- 验证：`docs/p1-validation.md` 3.1–3.5 共 19 项全部通过；fmt、严格 clippy、
+  21 个测试和扩展检查通过。
+- 决策：查询输入框提前自 P2 引入；P2 范围其余部分不变。
+- 阻塞：无；下一步进入 P2。
+
+### 2026-11-10（P1 自动验收与两处修复）
+
+- 阶段：P1 工程基础、单实例与平台桥接，状态保持“进行中”。
+- 完成：修复 `doctor` 在中文 locale 下无法读取扩展版本/状态；修复扩展断连后
+  CLI 等待旧实例退出时被 D-Bus activation 误导而超时。
+- 验证：3.1 由用户确认；3.2、3.4、3.5 及 3.3 的 20 次 toggle 由命令验证通过，
+  记录见 `docs/p1-validation.md` 3.7；fmt、严格 clippy 和 19 个测试通过。
+- 阻塞：3.3 的焦点、无动画、失焦隐藏和双显示器位置需用户人工确认。
+
+### 2026-11-09（P1 首轮实机反馈修复）
+
+- 阶段：P1 工程基础、单实例与平台桥接，状态保持“进行中”。
+- 完成：修复重新登录后服务 `inactive`（linger 下 `WantedBy=default.target` 不会
+  随新会话启动，改为 `graphical-session.target`）；无窗口 fallback 在启动宽限期内
+  探测扩展并升级为 resident；扩展在 GPUI 设置 app ID 后再执行启动隐藏，daemon
+  对无请求的可见窗口兜底隐藏。
+- 验证：fmt、严格 clippy、19 个测试和扩展检查通过；实机确认启动后 `minimized`、
+  show/hide 同 PID、扩展晚于 daemon 上线时自动切换 resident 且 toggle 正常。
+- 决策：P1 代码从主 checkout 合入 `lonisletend/dev` 分支继续开发；许可证统一为 MIT。
+- 阻塞：新扩展需重新登录加载，按 `docs/p1-validation.md` 3.1–3.5 完成人工验收。
 
 ### 2026-08-05（P1 实现完成，等待人工验收）
 

@@ -1,4 +1,4 @@
 [D-BUS Service]
-Name=io.askoala.App
+Name=com.lonestack.askoala.App
 Exec=/usr/bin/askoala daemon
 SystemdService=askoala.service

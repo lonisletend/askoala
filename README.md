@@ -40,7 +40,7 @@ askoala --invoke clip-stack --query example
 askoala doctor
 ```
 
-`--show`、`--hide`、`--toggle` 和 `--invoke` 都通过 `io.askoala.App` 发往唯一主
+`--show`、`--hide`、`--toggle` 和 `--invoke` 都通过 `com.lonestack.askoala.App` 发往唯一主
 进程。GNOME 扩展可用时使用常驻窗口和无动画隐藏；扩展缺失时隐藏会退出，下一次
 调用通过 D-Bus/systemd 重新激活。
 

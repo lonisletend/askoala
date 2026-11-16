@@ -1,6 +1,10 @@
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{RecvTimeoutError, SyncSender, sync_channel},
+};
 
 use askoala_core::CommandRequest;
+use futures::channel::mpsc::{Receiver, Sender, channel};
 
 use crate::REQUEST_TIMEOUT;
 
@@ -50,9 +54,18 @@ impl CommandEnvelope {
     }
 }
 
+/// Everything the GPUI thread reacts to, in arrival order.
+pub(crate) enum DaemonEvent {
+    Command(CommandEnvelope),
+    /// The GNOME extension (re)acquired its bus name.
+    ExtensionAppeared,
+}
+
+/// Bounded queue from D-Bus and platform threads to the GPUI thread. The GPUI
+/// side awaits the receiver, so an idle daemon never wakes up.
 #[derive(Clone)]
 pub(crate) struct CommandBroker {
-    sender: SyncSender<CommandEnvelope>,
+    sender: Arc<Mutex<Sender<DaemonEvent>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,21 +79,39 @@ pub(crate) enum BrokerError {
 }
 
 impl CommandBroker {
-    pub fn new() -> (Self, Receiver<CommandEnvelope>) {
-        let (sender, receiver) = sync_channel(QUEUE_CAPACITY);
-        (Self { sender }, receiver)
+    pub fn new() -> (Self, Receiver<DaemonEvent>) {
+        let (sender, receiver) = channel(QUEUE_CAPACITY);
+        (
+            Self {
+                sender: Arc::new(Mutex::new(sender)),
+            },
+            receiver,
+        )
+    }
+
+    /// Queues a platform event; dropped when the queue is full or closed.
+    pub fn notify(&self, event: DaemonEvent) {
+        if let Ok(mut sender) = self.sender.lock() {
+            let _ = sender.try_send(event);
+        }
     }
 
     pub fn dispatch(&self, request: CommandRequest) -> Result<CommandResponse, BrokerError> {
         let (response_sender, response_receiver) = sync_channel(1);
+        let event = DaemonEvent::Command(CommandEnvelope {
+            request,
+            response: response_sender,
+        });
         self.sender
-            .try_send(CommandEnvelope {
-                request,
-                response: response_sender,
-            })
-            .map_err(|error| match error {
-                TrySendError::Full(_) => BrokerError::Full,
-                TrySendError::Disconnected(_) => BrokerError::Unavailable,
+            .lock()
+            .map_err(|_| BrokerError::Unavailable)?
+            .try_send(event)
+            .map_err(|error| {
+                if error.is_full() {
+                    BrokerError::Full
+                } else {
+                    BrokerError::Unavailable
+                }
             })?;
         response_receiver
             .recv_timeout(REQUEST_TIMEOUT)
@@ -95,35 +126,37 @@ impl CommandBroker {
 mod tests {
     use std::thread;
 
+    use futures::{StreamExt, executor::block_on};
+
     use super::*;
 
     #[test]
     fn correlates_each_response_with_its_request() {
-        let (broker, receiver) = CommandBroker::new();
+        let (broker, mut receiver) = CommandBroker::new();
         let worker = thread::spawn(move || {
-            let command = receiver.recv().unwrap();
+            let Some(DaemonEvent::Command(command)) = block_on(receiver.next()) else {
+                panic!("expected a command");
+            };
             assert_eq!(command.request, CommandRequest::hide());
-            command.respond(CommandResponse::accepted("exiting"));
+            command.respond(CommandResponse::accepted("hidden"));
         });
 
         let response = broker.dispatch(CommandRequest::hide()).unwrap();
-        assert_eq!(response.state, "exiting");
+        assert_eq!(response.state, "hidden");
         worker.join().unwrap();
     }
 
     #[test]
     fn rejects_requests_when_the_bounded_queue_is_full() {
         let (broker, _receiver) = CommandBroker::new();
-        for _ in 0..QUEUE_CAPACITY {
-            let (response, _unused_receiver) = sync_channel(1);
-            broker
-                .sender
-                .try_send(CommandEnvelope {
-                    request: CommandRequest::hide(),
-                    response,
-                })
-                .unwrap();
-        }
+        // Fill the channel, including the per-sender slot futures reserves.
+        while broker
+            .sender
+            .lock()
+            .unwrap()
+            .try_send(DaemonEvent::ExtensionAppeared)
+            .is_ok()
+        {}
 
         assert!(matches!(
             broker.dispatch(CommandRequest::hide()),

@@ -9,6 +9,42 @@ use crate::AppPaths;
 #[serde(default)]
 pub struct AppConfig {
     pub window: WindowConfig,
+    pub appearance: AppearanceConfig,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub mode: AppearanceMode,
+}
+
+/// Window background treatment, see `docs/design.md` section 5.2.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearanceMode {
+    /// Real background blur when the GNOME extension supports it.
+    #[default]
+    Auto,
+    /// Require real blur and report a diagnostic when it is unavailable.
+    Blur,
+    /// GPUI alpha composition only.
+    Translucent,
+}
+
+impl AppearanceMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Blur => "blur",
+            Self::Translucent => "translucent",
+        }
+    }
+
+    #[must_use]
+    pub const fn wants_blur(self) -> bool {
+        !matches!(self, Self::Translucent)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -99,5 +135,14 @@ mod tests {
         assert_eq!(created, AppConfig::default());
         assert_eq!(loaded, created);
         assert!(paths.config_file().is_file());
+    }
+
+    #[test]
+    fn appearance_defaults_to_auto_for_existing_files() {
+        let config: AppConfig = toml::from_str("[window]\nhide_on_focus_loss = false\n").unwrap();
+        assert_eq!(config.appearance.mode, AppearanceMode::Auto);
+        let config: AppConfig = toml::from_str("[appearance]\nmode = \"translucent\"\n").unwrap();
+        assert!(!config.appearance.mode.wants_blur());
+        assert!(toml::from_str::<AppConfig>("[appearance]\nmode = \"frosted\"\n").is_err());
     }
 }

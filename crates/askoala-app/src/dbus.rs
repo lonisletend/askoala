@@ -1,24 +1,25 @@
 use std::{
     process::{Command, Stdio},
-    sync::mpsc::{Receiver, sync_channel},
+    sync::mpsc::sync_channel,
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use askoala_core::{CommandRequest, WindowAction};
-use tracing::info;
+use tracing::{info, warn};
 use zbus::{
-    blocking::{Connection, Proxy, connection},
+    blocking::{Connection, Proxy, connection, fdo::DBusProxy},
     fdo::{self, RequestNameFlags},
     interface,
+    names::{BusName, OwnedUniqueName},
 };
 
-use crate::broker::{CommandBroker, CommandEnvelope, CommandResponse};
+use crate::broker::{CommandBroker, CommandResponse};
 
-pub(crate) const APP_BUS_NAME: &str = "io.askoala.App";
-pub(crate) const APP_OBJECT_PATH: &str = "/io/askoala/App";
-pub(crate) const APP_INTERFACE: &str = "io.askoala.App";
+pub(crate) const APP_BUS_NAME: &str = "com.lonestack.askoala.App";
+pub(crate) const APP_OBJECT_PATH: &str = "/com/lonestack/askoala/App";
+pub(crate) const APP_INTERFACE: &str = "com.lonestack.askoala.App";
 const APP_PROTOCOL_VERSION: u32 = 1;
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -27,7 +28,7 @@ struct AppInterface {
     broker: CommandBroker,
 }
 
-#[interface(name = "io.askoala.App")]
+#[interface(name = "com.lonestack.askoala.App")]
 impl AppInterface {
     #[allow(clippy::unused_self)]
     fn ping(&self) -> u32 {
@@ -60,8 +61,12 @@ impl AppInterface {
     }
 }
 
-pub(crate) fn start_server() -> Result<Receiver<CommandEnvelope>> {
-    let (broker, receiver) = CommandBroker::new();
+/// Owns the application name and serves requests on a background thread.
+///
+/// A daemon supervised by the GNOME extension replaces any other owner; every
+/// other daemon allows that replacement and exits when it loses the name, so
+/// the supervised instance, whose window stays out of the window list, wins.
+pub(crate) fn start_server(supervised: bool, broker: CommandBroker) -> Result<()> {
     let (ready_sender, ready_receiver) = sync_channel(1);
     thread::Builder::new()
         .name("askoala-dbus".to_owned())
@@ -71,15 +76,18 @@ pub(crate) fn start_server() -> Result<Receiver<CommandEnvelope>> {
                 .and_then(connection::Builder::build);
             match connection {
                 Ok(connection) => {
-                    if let Err(error) = connection
-                        .request_name_with_flags(APP_BUS_NAME, RequestNameFlags::DoNotQueue.into())
-                    {
+                    let flags = if supervised {
+                        RequestNameFlags::DoNotQueue | RequestNameFlags::ReplaceExisting
+                    } else {
+                        RequestNameFlags::DoNotQueue | RequestNameFlags::AllowReplacement
+                    };
+                    if let Err(error) = connection.request_name_with_flags(APP_BUS_NAME, flags) {
                         let _ = ready_sender.send(Err(error.to_string()));
                         return;
                     }
                     let _ = ready_sender.send(Ok::<(), String>(()));
                     info!(bus_name = APP_BUS_NAME, "D-Bus service ready");
-                    hold_connection(connection);
+                    hold_connection(&connection);
                 }
                 Err(error) => {
                     let _ = ready_sender.send(Err(error.to_string()));
@@ -89,27 +97,29 @@ pub(crate) fn start_server() -> Result<Receiver<CommandEnvelope>> {
         .context("failed to start D-Bus service thread")?;
 
     match ready_receiver.recv_timeout(ACTIVATION_TIMEOUT) {
-        Ok(Ok(())) => Ok(receiver),
+        Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => bail!("failed to own {APP_BUS_NAME}: {error}"),
         Err(error) => Err(anyhow!("D-Bus service startup timed out: {error}")),
     }
 }
 
 pub(crate) fn send_request_with_activation(request: &CommandRequest) -> Result<CommandResponse> {
-    let response = send_request_activating(request)?;
+    let (response, replier) = send_request_activating(request)?;
     if response.state != "restart-required" {
         return Ok(response);
     }
 
-    wait_for_service_exit()?;
-    let response = send_request_activating(request)?;
+    wait_for_owner_exit(replier.as_ref())?;
+    let (response, _) = send_request_activating(request)?;
     if response.state == "restart-required" {
         bail!("application requested more than one backend restart");
     }
     Ok(response)
 }
 
-fn send_request_activating(request: &CommandRequest) -> Result<CommandResponse> {
+fn send_request_activating(
+    request: &CommandRequest,
+) -> Result<(CommandResponse, Option<OwnedUniqueName>)> {
     match send_request(request) {
         Ok(response) => Ok(response),
         Err(error) if service_is_unavailable(&error) => {
@@ -131,53 +141,56 @@ fn send_request_activating(request: &CommandRequest) -> Result<CommandResponse> 
     }
 }
 
-fn wait_for_service_exit() -> Result<()> {
+/// Waits until `replier`, the instance that asked for a restart, releases the
+/// application name. Pinging the name instead would auto-activate a new
+/// daemon through the D-Bus service file and never observe the exit.
+fn wait_for_owner_exit(replier: Option<&OwnedUniqueName>) -> Result<()> {
+    let Some(replier) = replier else {
+        bail!("restart reply did not identify the old application instance");
+    };
+    let connection = Connection::session().context("failed to connect to the session bus")?;
+    let bus = DBusProxy::new(&connection).context("failed to create D-Bus daemon proxy")?;
+    let name = BusName::try_from(APP_BUS_NAME).context("invalid application bus name")?;
     let deadline = Instant::now() + ACTIVATION_TIMEOUT;
     loop {
-        let result = ping_service();
-        if result.as_ref().is_err_and(service_is_unavailable) {
-            return Ok(());
+        match bus.get_name_owner(name.clone()) {
+            Ok(owner) if owner != *replier => return Ok(()),
+            Ok(_) => {}
+            Err(fdo::Error::NameHasNoOwner(_)) => return Ok(()),
+            Err(error) => {
+                return Err(anyhow!(error).context("failed while waiting for application exit"));
+            }
         }
         if Instant::now() >= deadline {
-            return match result {
-                Ok(_) => bail!("timed out waiting for the old application instance to exit"),
-                Err(error) => Err(error.context("failed while waiting for application exit")),
-            };
+            bail!("timed out waiting for the old application instance to exit");
         }
         thread::sleep(RETRY_INTERVAL);
     }
 }
 
-fn ping_service() -> Result<u32> {
+/// Sends `request` and returns the response with the unique name of the
+/// connection that answered it.
+fn send_request(request: &CommandRequest) -> Result<(CommandResponse, Option<OwnedUniqueName>)> {
     let connection = Connection::session().context("failed to connect to the session bus")?;
     let proxy = Proxy::new(&connection, APP_BUS_NAME, APP_OBJECT_PATH, APP_INTERFACE)
         .context("failed to create application D-Bus proxy")?;
-    proxy
-        .call("Ping", &())
-        .context("application D-Bus ping failed")
-}
-
-fn send_request(request: &CommandRequest) -> Result<CommandResponse> {
-    let connection = Connection::session().context("failed to connect to the session bus")?;
-    let proxy = Proxy::new(&connection, APP_BUS_NAME, APP_OBJECT_PATH, APP_INTERFACE)
-        .context("failed to create application D-Bus proxy")?;
-    let (accepted, state, message): (bool, String, String) = match request.action {
-        WindowAction::Show => proxy.call(
+    let reply = match request.action {
+        WindowAction::Show => proxy.call_method(
             "Show",
             &(
                 request.plugin.as_deref().unwrap_or(""),
                 request.query.as_deref().unwrap_or(""),
             ),
         ),
-        WindowAction::Hide => proxy.call("Hide", &()),
-        WindowAction::Toggle => proxy.call(
+        WindowAction::Hide => proxy.call_method("Hide", &()),
+        WindowAction::Toggle => proxy.call_method(
             "Toggle",
             &(
                 request.plugin.as_deref().unwrap_or(""),
                 request.query.as_deref().unwrap_or(""),
             ),
         ),
-        WindowAction::Invoke => proxy.call(
+        WindowAction::Invoke => proxy.call_method(
             "Invoke",
             &(
                 request.plugin.as_deref().unwrap_or(""),
@@ -186,11 +199,19 @@ fn send_request(request: &CommandRequest) -> Result<CommandResponse> {
         ),
     }
     .context("application D-Bus request failed")?;
-    Ok(CommandResponse {
-        accepted,
-        state,
-        message,
-    })
+    let replier = reply.header().sender().map(|name| name.to_owned().into());
+    let (accepted, state, message): (bool, String, String) = reply
+        .body()
+        .deserialize()
+        .context("invalid application D-Bus reply")?;
+    Ok((
+        CommandResponse {
+            accepted,
+            state,
+            message,
+        },
+        replier,
+    ))
 }
 
 fn spawn_daemon() -> Result<()> {
@@ -214,7 +235,27 @@ fn optional(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn hold_connection(_connection: Connection) {
+/// Keeps the connection alive and exits the process if another daemon takes
+/// over the application name.
+fn hold_connection(connection: &Connection) {
+    let name_lost = DBusProxy::new(connection).and_then(|proxy| proxy.receive_name_lost());
+    match name_lost {
+        Ok(signals) => {
+            for signal in signals {
+                if signal
+                    .args()
+                    .is_ok_and(|args| args.name().as_str() == APP_BUS_NAME)
+                {
+                    info!(
+                        bus_name = APP_BUS_NAME,
+                        "application name taken over by another daemon; exiting"
+                    );
+                    std::process::exit(0);
+                }
+            }
+        }
+        Err(error) => warn!(%error, "failed to watch for application name loss"),
+    }
     loop {
         thread::park();
     }

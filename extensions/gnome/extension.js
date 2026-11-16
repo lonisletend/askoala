@@ -1,63 +1,68 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const BUS_NAME = 'io.askoala.Platform.Gnome';
-const OBJECT_PATH = '/io/askoala/Platform/Gnome';
-const PROTOCOL_VERSION = 1;
-const CAPABILITIES = ['window-control-v1', 'focus-policy-v1'];
+// The daemon destroys its window on hide and opens a new one on show, so this
+// extension never shows, hides or minimizes it. It only adds what a Wayland
+// client cannot do on GNOME (docs/design.md section 9).
+const BUS_NAME = 'com.lonestack.askoala.Platform.Gnome';
+const OBJECT_PATH = '/com/lonestack/askoala/Platform/Gnome';
+const PROTOCOL_VERSION = 2;
+const CAPABILITIES = ['launcher-supervisor-v1', 'window-style-v1'];
+
+const BLUR_EFFECT_NAME = 'askoala-background-blur';
+// Validated in P0 against GNOME 48 (docs/p0-spike-report.md section 6).
+const BLUR_RADIUS = 28;
+const BLUR_BRIGHTNESS = 0.82;
+
+const SUPERVISOR_ENV = 'ASKOALA_SUPERVISOR';
+const SUPERVISOR_NAME = 'gnome-shell';
+// Respawn a crashed daemon at most this many times per window.
+const RESTART_LIMIT = 5;
+const RESTART_WINDOW_US = 60 * GLib.USEC_PER_SEC;
+const RESTART_DELAY_MS = 1000;
 
 const INTERFACE_XML = `
 <node>
-  <interface name="io.askoala.Platform.Gnome">
+  <interface name="com.lonestack.askoala.Platform.Gnome">
     <method name="Ping">
       <arg name="version" type="u" direction="out"/>
     </method>
     <method name="GetCapabilities">
       <arg name="capabilities" type="as" direction="out"/>
     </method>
-    <method name="RegisterWindow">
-      <arg name="app_id" type="s" direction="in"/>
-      <arg name="start_hidden" type="b" direction="in"/>
-      <arg name="hide_on_focus_loss" type="b" direction="in"/>
+    <method name="EnsureLauncher">
       <arg name="success" type="b" direction="out"/>
     </method>
-    <method name="ShowWindow">
+    <method name="GetLauncherState">
       <arg name="app_id" type="s" direction="in"/>
+      <arg name="running" type="b" direction="out"/>
+      <arg name="pid" type="s" direction="out"/>
+      <arg name="window" type="s" direction="out"/>
+    </method>
+    <method name="ConfigureWindows">
+      <arg name="app_id" type="s" direction="in"/>
+      <arg name="blur" type="b" direction="in"/>
       <arg name="success" type="b" direction="out"/>
     </method>
-    <method name="HideWindow">
-      <arg name="app_id" type="s" direction="in"/>
-      <arg name="success" type="b" direction="out"/>
-    </method>
-    <method name="ToggleWindow">
-      <arg name="app_id" type="s" direction="in"/>
-      <arg name="success" type="b" direction="out"/>
-    </method>
-    <method name="GetWindowState">
-      <arg name="app_id" type="s" direction="in"/>
-      <arg name="state" type="s" direction="out"/>
-    </method>
-    <method name="SetHideOnFocusLoss">
-      <arg name="enabled" type="b" direction="in"/>
-      <arg name="success" type="b" direction="out"/>
-    </method>
-    <signal name="WindowStateChanged">
-      <arg name="app_id" type="s"/>
-      <arg name="state" type="s"/>
-    </signal>
   </interface>
 </node>`;
 
 export default class AskoalaExtension extends Extension {
     enable() {
-        this._managedAppId = null;
-        this._startHidden = true;
-        this._hideOnFocusLoss = true;
-        this._targetWasFocused = false;
-        this._previousWindow = null;
+        this._styledAppId = null;
+        this._blurEnabled = false;
+        this._waylandClient = null;
+        this._subprocess = null;
+        this._subprocessCancellable = null;
+        this._restartTimes = [];
+        this._restartSourceId = 0;
+        // MetaWindow -> signal handler ids still waiting to fire.
+        this._pendingWindows = new Map();
 
         this._dbus = Gio.DBusExportedObject.wrapJSObject(INTERFACE_XML, this);
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
@@ -69,24 +74,31 @@ export default class AskoalaExtension extends Extension {
             null
         );
 
-        this._focusWindowChangedId = global.display.connect(
-            'notify::focus-window',
-            () => this._onFocusWindowChanged()
-        );
         this._windowCreatedId = global.display.connect(
             'window-created',
             (_display, metaWindow) => this._onWindowCreated(metaWindow)
         );
+
+        // Login startup: the supervised daemon replaces any instance that D-Bus
+        // or systemd activated before the extension was ready.
+        this._startLauncher();
     }
 
     disable() {
-        if (this._focusWindowChangedId)
-            global.display.disconnect(this._focusWindowChangedId);
-        this._focusWindowChangedId = 0;
+        this._stopLauncher();
 
         if (this._windowCreatedId)
             global.display.disconnect(this._windowCreatedId);
         this._windowCreatedId = 0;
+
+        for (const [metaWindow, ids] of this._pendingWindows) {
+            for (const id of ids)
+                metaWindow.disconnect(id);
+        }
+        this._pendingWindows.clear();
+
+        for (const actor of global.get_window_actors())
+            actor.remove_effect_by_name(BLUR_EFFECT_NAME);
 
         if (this._nameOwnerId)
             Gio.bus_unown_name(this._nameOwnerId);
@@ -94,9 +106,7 @@ export default class AskoalaExtension extends Extension {
 
         this._dbus?.unexport();
         this._dbus = null;
-        this._managedAppId = null;
-        this._previousWindow = null;
-        this._targetWasFocused = false;
+        this._styledAppId = null;
     }
 
     Ping() {
@@ -107,140 +117,102 @@ export default class AskoalaExtension extends Extension {
         return CAPABILITIES;
     }
 
-    RegisterWindow(appId, startHidden, hideOnFocusLoss) {
-        this._managedAppId = appId;
-        this._startHidden = startHidden;
-        this._hideOnFocusLoss = hideOnFocusLoss;
-        this._targetWasFocused = false;
-
-        const target = this._findWindow(appId);
-        if (target && startHidden)
-            this._setWindowMinimized(target, true);
-        return true;
+    EnsureLauncher() {
+        return this._startLauncher();
     }
 
-    ShowWindow(appId) {
-        const target = this._findWindow(appId);
-        if (!target)
-            return false;
-
-        const focused = global.display.focus_window;
-        if (focused && focused !== target.metaWindow)
-            this._previousWindow = focused;
-
-        this._managedAppId = appId;
-        this._targetWasFocused = false;
-        this._setWindowMinimized(target, false);
-        this._centerWindow(target.metaWindow);
-        target.metaWindow.activate(global.get_current_time());
-        this._emitWindowState(appId, 'visible');
-        return true;
+    // window is "missing", "listed" (in Dock and Alt+Tab) or "hidden".
+    GetLauncherState(appId) {
+        const metaWindow = this._findWindow(appId);
+        let window = 'missing';
+        if (metaWindow)
+            window = metaWindow.skip_taskbar ? 'hidden' : 'listed';
+        return [
+            this._subprocess !== null,
+            this._subprocess?.get_identifier() ?? '',
+            window,
+        ];
     }
 
-    HideWindow(appId) {
-        const target = this._findWindow(appId);
-        if (!target)
-            return false;
-
-        this._targetWasFocused = false;
-        this._setWindowMinimized(target, true);
-        this._activatePreviousWindow();
-        return true;
-    }
-
-    ToggleWindow(appId) {
-        const target = this._findWindow(appId);
-        if (!target)
-            return false;
-
-        if (target.metaWindow.minimized)
-            return this.ShowWindow(appId);
-        return this.HideWindow(appId);
-    }
-
-    GetWindowState(appId) {
-        return this._windowState(this._findWindow(appId));
-    }
-
-    SetHideOnFocusLoss(enabled) {
-        this._hideOnFocusLoss = enabled;
+    ConfigureWindows(appId, blur) {
+        this._styledAppId = appId;
+        this._blurEnabled = blur;
+        for (const actor of global.get_window_actors()) {
+            if (this._matches(actor.get_meta_window(), appId))
+                this._syncBlur(actor);
+        }
         return true;
     }
 
     _onWindowCreated(metaWindow) {
-        if (!this._managedAppId || !this._matches(metaWindow, this._managedAppId))
+        // Once per window, at creation. Mutter refuses to minimize
+        // skip-taskbar windows, which is fine because the daemon never
+        // minimizes; toggling this state per hide crashed gnome-shell in v4.
+        if (this._waylandClient?.owns_window(metaWindow))
+            this._waylandClient.hide_from_window_list(metaWindow);
+
+        if (!this._styledAppId)
             return;
 
-        GLib.idle_add(GLib.PRIORITY_HIGH_IDLE, () => {
-            const target = this._findWindow(this._managedAppId);
-            if (target && this._startHidden)
-                this._setWindowMinimized(target, true);
-            return GLib.SOURCE_REMOVE;
+        // GPUI commits its xdg_toplevel before set_app_id, so the identifiers
+        // are usually still empty here.
+        if (this._matches(metaWindow, this._styledAppId)) {
+            this._styleWindow(metaWindow);
+            return;
+        }
+        const onIdentified = () => {
+            if (!this._matches(metaWindow, this._styledAppId))
+                return;
+            this._forgetWindow(metaWindow);
+            this._styleWindow(metaWindow);
+        };
+        this._trackWindow(metaWindow, [
+            metaWindow.connect('notify::wm-class', onIdentified),
+            metaWindow.connect('notify::gtk-application-id', onIdentified),
+        ]);
+    }
+
+    _styleWindow(metaWindow) {
+        const actor = metaWindow.get_compositor_private();
+        if (actor)
+            this._syncBlur(actor);
+
+        // Center once the size is known. 'shown' fires before the first frame
+        // is painted, so the move is not visible.
+        const id = metaWindow.connect('shown', () => {
+            this._forgetWindow(metaWindow);
+            const shownActor = metaWindow.get_compositor_private();
+            if (shownActor)
+                this._syncBlur(shownActor);
+            this._centerWindow(metaWindow);
         });
+        this._trackWindow(metaWindow, [id]);
     }
 
-    _onFocusWindowChanged() {
-        if (!this._hideOnFocusLoss || !this._managedAppId)
-            return;
-
-        const target = this._findWindow(this._managedAppId);
-        if (!target) {
-            this._targetWasFocused = false;
-            return;
+    _trackWindow(metaWindow, ids) {
+        if (!this._pendingWindows.has(metaWindow)) {
+            ids.push(metaWindow.connect('unmanaged', () => this._forgetWindow(metaWindow)));
+            this._pendingWindows.set(metaWindow, ids);
+        } else {
+            this._pendingWindows.get(metaWindow).push(...ids);
         }
+    }
 
-        if (global.display.focus_window === target.metaWindow) {
-            this._targetWasFocused = true;
+    _forgetWindow(metaWindow) {
+        for (const id of this._pendingWindows.get(metaWindow) ?? [])
+            metaWindow.disconnect(id);
+        this._pendingWindows.delete(metaWindow);
+    }
+
+    _syncBlur(actor) {
+        actor.remove_effect_by_name(BLUR_EFFECT_NAME);
+        if (!this._blurEnabled)
             return;
-        }
-
-        if (!this._targetWasFocused || target.metaWindow.minimized)
-            return;
-
-        this._targetWasFocused = false;
-        this._setWindowMinimized(target, true);
-    }
-
-    _findWindow(appId) {
-        for (const actor of global.get_window_actors()) {
-            const metaWindow = actor.get_meta_window();
-            if (this._matches(metaWindow, appId))
-                return {actor, metaWindow};
-        }
-        return null;
-    }
-
-    _matches(metaWindow, appId) {
-        return [
-            metaWindow.get_wm_class(),
-            metaWindow.get_gtk_application_id(),
-        ].includes(appId);
-    }
-
-    _windowState(target) {
-        if (!target)
-            return 'missing';
-        return target.metaWindow.minimized ? 'minimized' : 'visible';
-    }
-
-    _setWindowMinimized(target, minimized) {
-        if (target.metaWindow.minimized === minimized) {
-            this._emitWindowState(
-                this._managedAppId,
-                minimized ? 'minimized' : 'visible'
-            );
-            return;
-        }
-
-        Main.wm.skipNextEffect(target.actor);
-        if (minimized)
-            target.metaWindow.minimize();
-        else
-            target.metaWindow.unminimize();
-        this._emitWindowState(
-            this._managedAppId,
-            minimized ? 'minimized' : 'visible'
-        );
+        actor.add_effect_with_name(BLUR_EFFECT_NAME, new Shell.BlurEffect({
+            brightness: BLUR_BRIGHTNESS,
+            mode: Shell.BlurMode.BACKGROUND,
+            radius: BLUR_RADIUS,
+        }));
     }
 
     _centerWindow(metaWindow) {
@@ -251,17 +223,110 @@ export default class AskoalaExtension extends Extension {
         metaWindow.move_frame(true, x, y);
     }
 
-    _activatePreviousWindow() {
-        if (this._previousWindow)
-            this._previousWindow.activate(global.get_current_time());
+    _findWindow(appId) {
+        return global.get_window_actors()
+            .map(actor => actor.get_meta_window())
+            .find(metaWindow => this._matches(metaWindow, appId)) ?? null;
     }
 
-    _emitWindowState(appId, state) {
-        if (!appId || !this._dbus)
+    _matches(metaWindow, appId) {
+        return [
+            metaWindow.get_wm_class(),
+            metaWindow.get_gtk_application_id(),
+        ].includes(appId);
+    }
+
+    _resolveExecutable() {
+        const candidates = [
+            GLib.getenv('ASKOALA_EXECUTABLE'),
+            GLib.find_program_in_path('askoala'),
+            GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'askoala']),
+            '/usr/bin/askoala',
+        ];
+        return candidates.find(path =>
+            path && GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE)) ?? null;
+    }
+
+    // The daemon must be spawned through Meta.WaylandClient: GNOME only lets
+    // an extension hide windows of clients it started from the window list.
+    _startLauncher() {
+        if (this._subprocess)
+            return true;
+        if (!Meta.is_wayland_compositor())
+            return false;
+
+        const executable = this._resolveExecutable();
+        if (!executable) {
+            console.warn('Askoala: daemon executable not found; not supervising');
+            return false;
+        }
+
+        // Route daemon output to the journal under its own identifier.
+        const journal = GLib.find_program_in_path('systemd-cat');
+        const argv = journal
+            ? [journal, '-t', 'askoala', executable, 'daemon']
+            : [executable, 'daemon'];
+        const launcher = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.NONE});
+        launcher.setenv(SUPERVISOR_ENV, SUPERVISOR_NAME, true);
+
+        try {
+            if (Meta.WaylandClient.new_subprocess) {
+                this._waylandClient = Meta.WaylandClient.new_subprocess(
+                    global.context, launcher, argv);
+                this._subprocess = this._waylandClient.get_subprocess();
+            } else {
+                this._waylandClient = Meta.WaylandClient.new(global.context, launcher);
+                this._subprocess = this._waylandClient.spawnv(global.display, argv);
+            }
+        } catch (error) {
+            console.error(`Askoala: failed to start daemon: ${error.message}`);
+            this._waylandClient = null;
+            this._subprocess = null;
+            return false;
+        } finally {
+            launcher.close?.();
+        }
+
+        const subprocess = this._subprocess;
+        this._subprocessCancellable = new Gio.Cancellable();
+        subprocess.wait_async(this._subprocessCancellable, () => {
+            if (this._subprocess !== subprocess)
+                return;
+            console.warn(`Askoala: daemon exited (status ${subprocess.get_exit_status()})`);
+            this._subprocess = null;
+            this._waylandClient = null;
+            this._subprocessCancellable = null;
+            this._scheduleRestart();
+        });
+        return true;
+    }
+
+    _scheduleRestart() {
+        const now = GLib.get_monotonic_time();
+        this._restartTimes = this._restartTimes.filter(time => now - time < RESTART_WINDOW_US);
+        if (this._restartTimes.length >= RESTART_LIMIT) {
+            console.error('Askoala: daemon keeps exiting; giving up until re-enabled');
             return;
-        this._dbus.emit_signal(
-            'WindowStateChanged',
-            new GLib.Variant('(ss)', [appId, state])
-        );
+        }
+        this._restartTimes.push(now);
+        this._restartSourceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RESTART_DELAY_MS, () => {
+            this._restartSourceId = 0;
+            this._startLauncher();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _stopLauncher() {
+        if (this._restartSourceId)
+            GLib.source_remove(this._restartSourceId);
+        this._restartSourceId = 0;
+        this._restartTimes = [];
+
+        const subprocess = this._subprocess;
+        this._subprocess = null;
+        this._waylandClient = null;
+        this._subprocessCancellable?.cancel();
+        this._subprocessCancellable = null;
+        subprocess?.send_signal(15);
     }
 }

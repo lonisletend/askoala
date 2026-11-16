@@ -1,13 +1,12 @@
 [Unit]
 Description=Askoala launcher
+# Started on demand by D-Bus activation only. With the GNOME extension, the
+# extension starts and supervises the daemon instead (docs/design.md 4.2).
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 Type=dbus
-BusName=io.askoala.App
+BusName=com.lonestack.askoala.App
 ExecStart=/usr/bin/askoala daemon
 Restart=on-failure
-
-[Install]
-WantedBy=default.target

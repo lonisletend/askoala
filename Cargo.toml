@@ -6,6 +6,7 @@ members = [
     "crates/askoala-ui",
     "spikes/gpui-smoke",
 ]
+exclude = ["spikes/remap-spike", "vendor/gpui"]
 resolver = "2"
 
 [workspace.package]
@@ -16,6 +17,7 @@ rust-version = "1.92"
 [workspace.dependencies]
 anyhow = "=1.0.102"
 clap = { version = "=4.6.5", features = ["derive"] }
+futures = "=0.3.33"
 gpui = { version = "=0.2.2", default-features = false, features = ["wayland"] }
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -26,6 +28,10 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 unicode-segmentation = "=1.13.3"
 zbus = { version = "=5.18.0", default-features = false, features = ["blocking-api", "async-io"] }
+
+# One-line patch: keep the event loop alive without windows (vendor/README.md).
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

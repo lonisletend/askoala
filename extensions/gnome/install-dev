@@ -2,8 +2,16 @@
 set -euo pipefail
 
 readonly SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-readonly UUID='askoala@askoala.io'
+readonly UUID='askoala@askoala.lonestack.com'
 readonly PACKAGE="$SCRIPT_DIR/$UUID.shell-extension.zip"
+
+# The extension UUID was askoala@askoala.io before 2026-11-10.
+readonly LEGACY_UUID='askoala@askoala.io'
+if gnome-extensions info "$LEGACY_UUID" >/dev/null 2>&1; then
+    gnome-extensions disable "$LEGACY_UUID" || true
+    gnome-extensions uninstall "$LEGACY_UUID"
+    printf 'Removed legacy extension %s.\n' "$LEGACY_UUID"
+fi
 
 cd "$SCRIPT_DIR"
 gnome-extensions pack --force

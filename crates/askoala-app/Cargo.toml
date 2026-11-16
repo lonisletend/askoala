@@ -16,6 +16,7 @@ askoala-platform-linux = { path = "../askoala-platform-linux" }
 askoala-ui = { path = "../askoala-ui" }
 anyhow.workspace = true
 clap.workspace = true
+futures.workspace = true
 gpui.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -10,6 +10,7 @@ publish = false
 askoala-core = { path = "../askoala-core" }
 anyhow.workspace = true
 gpui.workspace = true
+unicode-segmentation.workspace = true
 
 [lints]
 workspace = true

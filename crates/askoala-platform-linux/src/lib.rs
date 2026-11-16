@@ -1,10 +1,11 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-};
+//! Client for the optional GNOME Shell extension.
+//!
+//! Window lifecycle no longer depends on the extension: the daemon destroys
+//! its window on hide and opens a new one on show. The extension adds what a
+//! Wayland client cannot do on GNOME: keeping the window out of the Dock and
+//! Alt+Tab (only for a daemon it spawned), centering it, and background blur.
+
+use std::thread;
 
 use thiserror::Error;
 use tracing::warn;
@@ -15,188 +16,148 @@ use zbus::{
     message::Type as MessageType,
 };
 
-pub const GNOME_PLATFORM_BUS_NAME: &str = "io.askoala.Platform.Gnome";
-pub const GNOME_PLATFORM_OBJECT_PATH: &str = "/io/askoala/Platform/Gnome";
-pub const GNOME_PLATFORM_INTERFACE: &str = "io.askoala.Platform.Gnome";
-pub const GNOME_PROTOCOL_VERSION: u32 = 1;
-pub const WINDOW_CONTROL_CAPABILITY: &str = "window-control-v1";
-pub const FOCUS_POLICY_CAPABILITY: &str = "focus-policy-v1";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BackendKind {
-    GnomeShell,
-    ProcessRestart,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlatformStatus {
-    pub backend: BackendKind,
-    pub protocol_version: Option<u32>,
-    pub capabilities: Vec<String>,
-    pub available: bool,
-    pub detail: String,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CompositorWindowState {
-    Missing,
-    Minimized,
-    Visible,
-}
+pub const GNOME_PLATFORM_BUS_NAME: &str = "com.lonestack.askoala.Platform.Gnome";
+pub const GNOME_PLATFORM_OBJECT_PATH: &str = "/com/lonestack/askoala/Platform/Gnome";
+pub const GNOME_PLATFORM_INTERFACE: &str = "com.lonestack.askoala.Platform.Gnome";
+pub const GNOME_PROTOCOL_VERSION: u32 = 2;
+/// `EnsureLauncher` and `GetLauncherState`: the extension spawns the daemon
+/// and hides each of its windows from the window list once, at creation.
+pub const LAUNCHER_SUPERVISOR_CAPABILITY: &str = "launcher-supervisor-v1";
+/// `ConfigureWindows`: center new windows and optionally blur behind them.
+pub const WINDOW_STYLE_CAPABILITY: &str = "window-style-v1";
+/// Environment variable the extension sets on the daemon it supervises.
+pub const SUPERVISOR_ENV: &str = "ASKOALA_SUPERVISOR";
+pub const GNOME_SUPERVISOR: &str = "gnome-shell";
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
     #[error("failed to connect to the session bus: {0}")]
     SessionBus(#[source] zbus::Error),
-    #[error("GNOME platform D-Bus call failed: {0}")]
+    #[error("GNOME extension D-Bus call failed: {0}")]
     Dbus(#[source] zbus::Error),
-    #[error("GNOME platform protocol {actual} is incompatible with required version {required}")]
+    #[error("GNOME extension protocol {actual} is incompatible with required version {required}")]
     Protocol { actual: u32, required: u32 },
-    #[error("GNOME platform is missing required capabilities: {0}")]
-    Capabilities(String),
-    #[error("GNOME platform returned unknown window state '{0}'")]
-    WindowState(String),
 }
 
+/// Whether the current launcher window appears in the Dock and Alt+Tab.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowListing {
+    /// No launcher window exists.
+    Missing,
+    Listed,
+    Hidden,
+}
+
+impl WindowListing {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Listed => "listed",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "listed" => Self::Listed,
+            "hidden" => Self::Hidden,
+            _ => Self::Missing,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LauncherState {
+    /// The extension runs a supervised daemon.
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub window: WindowListing,
+}
+
+/// A connected, protocol-compatible GNOME extension.
 #[derive(Clone)]
-pub struct GnomePlatform {
+pub struct GnomeExtension {
     connection: Connection,
-    available: Arc<AtomicBool>,
     protocol_version: u32,
     capabilities: Vec<String>,
 }
 
-#[derive(Clone)]
-pub enum LinuxPlatform {
-    Gnome(GnomePlatform),
-    ProcessRestart { reason: String },
-}
-
-impl LinuxPlatform {
-    #[must_use]
-    pub fn detect() -> Self {
-        match GnomePlatform::connect() {
-            Ok(platform) => Self::Gnome(platform),
-            Err(error) => Self::ProcessRestart {
-                reason: error.to_string(),
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn status(&self) -> PlatformStatus {
-        match self {
-            Self::Gnome(platform) => platform.status(),
-            Self::ProcessRestart { reason } => PlatformStatus {
-                backend: BackendKind::ProcessRestart,
-                protocol_version: None,
-                capabilities: Vec::new(),
-                available: false,
-                detail: reason.clone(),
-            },
-        }
-    }
-}
-
-impl GnomePlatform {
-    /// Connects to and validates the GNOME platform extension.
+impl GnomeExtension {
+    /// Connects to the extension and checks its protocol version.
     ///
     /// # Errors
     ///
-    /// Returns an error when the bus, protocol, or required capabilities are unavailable.
+    /// Returns an error when the session bus or extension is unavailable, or
+    /// when its protocol version is incompatible.
     pub fn connect() -> Result<Self, PlatformError> {
         let connection = Connection::session().map_err(PlatformError::SessionBus)?;
-        let proxy = platform_proxy(&connection)?;
+        let proxy = proxy(&connection)?;
         let protocol_version: u32 = proxy.call("Ping", &()).map_err(PlatformError::Dbus)?;
-        validate_protocol(protocol_version)?;
+        if protocol_version != GNOME_PROTOCOL_VERSION {
+            return Err(PlatformError::Protocol {
+                actual: protocol_version,
+                required: GNOME_PROTOCOL_VERSION,
+            });
+        }
         let capabilities: Vec<String> = proxy
             .call("GetCapabilities", &())
             .map_err(PlatformError::Dbus)?;
-        validate_capabilities(&capabilities)?;
         drop(proxy);
-
-        let available = Arc::new(AtomicBool::new(true));
-        start_owner_monitor(Arc::clone(&available));
         Ok(Self {
             connection,
-            available,
             protocol_version,
             capabilities,
         })
     }
 
     #[must_use]
-    pub fn status(&self) -> PlatformStatus {
-        PlatformStatus {
-            backend: BackendKind::GnomeShell,
-            protocol_version: Some(self.protocol_version),
-            capabilities: self.capabilities.clone(),
-            available: self.available.load(Ordering::Acquire),
-            detail: "GNOME Shell platform extension".to_owned(),
-        }
+    pub fn protocol_version(&self) -> u32 {
+        self.protocol_version
     }
 
-    /// Registers the application's window policy before the window is created.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the extension cannot accept the registration.
-    pub fn register_window(
-        &self,
-        app_id: &str,
-        start_hidden: bool,
-        hide_on_focus_loss: bool,
-    ) -> Result<bool, PlatformError> {
-        self.call(
-            "RegisterWindow",
-            &(app_id, start_hidden, hide_on_focus_loss),
-        )
+    #[must_use]
+    pub fn capabilities(&self) -> &[String] {
+        &self.capabilities
     }
 
-    /// Shows and activates the registered window.
+    #[must_use]
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|actual| actual == capability)
+    }
+
+    /// Asks the extension to start its supervised daemon if none is running.
     ///
     /// # Errors
     ///
     /// Returns an error when the extension call fails.
-    pub fn show_window(&self, app_id: &str) -> Result<bool, PlatformError> {
-        self.call("ShowWindow", &(app_id,))
+    pub fn ensure_launcher(&self) -> Result<bool, PlatformError> {
+        self.call("EnsureLauncher", &())
     }
 
-    /// Hides the registered window without a Shell animation.
+    /// Reports the supervised daemon and the current window's listing.
     ///
     /// # Errors
     ///
     /// Returns an error when the extension call fails.
-    pub fn hide_window(&self, app_id: &str) -> Result<bool, PlatformError> {
-        self.call("HideWindow", &(app_id,))
+    pub fn launcher_state(&self, app_id: &str) -> Result<LauncherState, PlatformError> {
+        let (running, pid, window): (bool, String, String) =
+            self.call("GetLauncherState", &(app_id,))?;
+        Ok(LauncherState {
+            running,
+            pid: pid.parse().ok(),
+            window: WindowListing::parse(&window),
+        })
     }
 
-    /// Toggles the registered window.
+    /// Sets how the extension styles every window with `app_id`, now and in
+    /// the future: centered on the current monitor, blurred when `blur`.
     ///
     /// # Errors
     ///
     /// Returns an error when the extension call fails.
-    pub fn toggle_window(&self, app_id: &str) -> Result<bool, PlatformError> {
-        self.call("ToggleWindow", &(app_id,))
-    }
-
-    /// Updates the focus-loss policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the extension call fails.
-    pub fn set_hide_on_focus_loss(&self, enabled: bool) -> Result<bool, PlatformError> {
-        self.call("SetHideOnFocusLoss", &(enabled,))
-    }
-
-    /// Reads the compositor's current state for the Askoala window.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the extension call fails or returns an unknown state.
-    pub fn window_state(&self, app_id: &str) -> Result<CompositorWindowState, PlatformError> {
-        let state: String = self.call("GetWindowState", &(app_id,))?;
-        parse_window_state(&state)
+    pub fn configure_windows(&self, app_id: &str, blur: bool) -> Result<bool, PlatformError> {
+        self.call("ConfigureWindows", &(app_id, blur))
     }
 
     fn call<B, R>(&self, method: &str, body: &B) -> Result<R, PlatformError>
@@ -204,21 +165,47 @@ impl GnomePlatform {
         B: serde::ser::Serialize + zbus::zvariant::DynamicType,
         R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
     {
-        let result = platform_proxy(&self.connection)?.call(method, body);
-        match result {
-            Ok(value) => {
-                self.available.store(true, Ordering::Release);
-                Ok(value)
-            }
-            Err(error) => {
-                self.available.store(false, Ordering::Release);
-                Err(PlatformError::Dbus(error))
-            }
-        }
+        proxy(&self.connection)?
+            .call(method, body)
+            .map_err(PlatformError::Dbus)
     }
 }
 
-fn platform_proxy(connection: &Connection) -> Result<Proxy<'_>, PlatformError> {
+/// Calls `on_appeared` on a background thread each time the extension takes
+/// its bus name, e.g. when it is enabled after the daemon started at login.
+pub fn watch_extension(on_appeared: impl Fn() + Send + 'static) {
+    let result = thread::Builder::new()
+        .name("askoala-extension-watch".to_owned())
+        .spawn(move || {
+            if let Err(error) = watch(&on_appeared) {
+                warn!(%error, "GNOME extension watcher stopped");
+            }
+        });
+    if let Err(error) = result {
+        warn!(%error, "failed to start GNOME extension watcher");
+    }
+}
+
+fn watch(on_appeared: &impl Fn()) -> Result<(), zbus::Error> {
+    let connection = Connection::session()?;
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .add_arg(GNOME_PLATFORM_BUS_NAME)?
+        .build();
+    for message in MessageIterator::for_match_rule(rule, &connection, Some(4))? {
+        if let Some(signal) = NameOwnerChanged::from_message(message?)
+            && signal.args()?.new_owner().is_some()
+        {
+            on_appeared();
+        }
+    }
+    Ok(())
+}
+
+fn proxy(connection: &Connection) -> Result<Proxy<'_>, PlatformError> {
     Proxy::new(
         connection,
         GNOME_PLATFORM_BUS_NAME,
@@ -228,102 +215,16 @@ fn platform_proxy(connection: &Connection) -> Result<Proxy<'_>, PlatformError> {
     .map_err(PlatformError::Dbus)
 }
 
-fn validate_capabilities(capabilities: &[String]) -> Result<(), PlatformError> {
-    let missing: Vec<_> = [WINDOW_CONTROL_CAPABILITY, FOCUS_POLICY_CAPABILITY]
-        .into_iter()
-        .filter(|required| !capabilities.iter().any(|actual| actual == required))
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(PlatformError::Capabilities(missing.join(", ")))
-    }
-}
-
-fn validate_protocol(actual: u32) -> Result<(), PlatformError> {
-    if actual == GNOME_PROTOCOL_VERSION {
-        Ok(())
-    } else {
-        Err(PlatformError::Protocol {
-            actual,
-            required: GNOME_PROTOCOL_VERSION,
-        })
-    }
-}
-
-fn parse_window_state(state: &str) -> Result<CompositorWindowState, PlatformError> {
-    match state {
-        "missing" => Ok(CompositorWindowState::Missing),
-        "minimized" => Ok(CompositorWindowState::Minimized),
-        "visible" => Ok(CompositorWindowState::Visible),
-        unknown => Err(PlatformError::WindowState(unknown.to_owned())),
-    }
-}
-
-fn start_owner_monitor(available: Arc<AtomicBool>) {
-    let result = thread::Builder::new()
-        .name("askoala-platform-owner".to_owned())
-        .spawn(move || {
-            if let Err(error) = monitor_owner(&available) {
-                available.store(false, Ordering::Release);
-                warn!(%error, "GNOME platform owner monitor stopped");
-            }
-        });
-    if let Err(error) = result {
-        warn!(%error, "failed to start GNOME platform owner monitor");
-    }
-}
-
-fn monitor_owner(available: &AtomicBool) -> Result<(), zbus::Error> {
-    let connection = Connection::session()?;
-    let rule = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .sender("org.freedesktop.DBus")?
-        .interface("org.freedesktop.DBus")?
-        .member("NameOwnerChanged")?
-        .add_arg(GNOME_PLATFORM_BUS_NAME)?
-        .build();
-    let iterator = MessageIterator::for_match_rule(rule, &connection, Some(4))?;
-    for message in iterator {
-        let message = message?;
-        if let Some(signal) = NameOwnerChanged::from_message(message) {
-            let _arguments = signal.args()?;
-            // A replacement owner must complete protocol and capability negotiation in a
-            // fresh process before it can control the application window.
-            available.store(false, Ordering::Release);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::WindowListing;
 
     #[test]
-    fn validates_required_capabilities() {
-        assert!(
-            validate_capabilities(&[
-                WINDOW_CONTROL_CAPABILITY.to_owned(),
-                FOCUS_POLICY_CAPABILITY.to_owned(),
-            ])
-            .is_ok()
-        );
-        assert!(validate_capabilities(&[WINDOW_CONTROL_CAPABILITY.to_owned()]).is_err());
-    }
-
-    #[test]
-    fn rejects_incompatible_protocol_versions() {
-        assert!(validate_protocol(GNOME_PROTOCOL_VERSION).is_ok());
-        assert!(validate_protocol(GNOME_PROTOCOL_VERSION + 1).is_err());
-    }
-
-    #[test]
-    fn parses_known_window_states() {
-        assert_eq!(
-            parse_window_state("minimized").unwrap(),
-            CompositorWindowState::Minimized
-        );
-        assert!(parse_window_state("closing").is_err());
+    fn parses_window_listing_and_treats_unknown_as_missing() {
+        assert_eq!(WindowListing::parse("hidden"), WindowListing::Hidden);
+        assert_eq!(WindowListing::parse("listed"), WindowListing::Listed);
+        assert_eq!(WindowListing::parse("missing"), WindowListing::Missing);
+        assert_eq!(WindowListing::parse("minimized"), WindowListing::Missing);
+        assert_eq!(WindowListing::Hidden.as_str(), "hidden");
     }
 }

@@ -1,16 +1,23 @@
 use std::{env, path::Path, process::Command};
 
 use anyhow::{Context as _, Result};
-use askoala_core::{AppPaths, Database, SCHEMA_VERSION};
-use askoala_platform_linux::{BackendKind, LinuxPlatform};
+use askoala_core::{AppConfig, AppPaths, Database, SCHEMA_VERSION};
+use askoala_platform_linux::{
+    GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, SUPERVISOR_ENV,
+    WINDOW_STYLE_CAPABILITY,
+};
+use askoala_ui::APP_ID;
+use zbus::{blocking::Connection, blocking::fdo::DBusProxy, names::BusName};
 
-const EXTENSION_UUID: &str = "askoala@askoala.io";
+use crate::dbus::APP_BUS_NAME;
+
+const EXTENSION_UUID: &str = "askoala@askoala.lonestack.com";
 
 pub(crate) fn run() -> Result<()> {
     let paths = AppPaths::discover().context("failed to initialize XDG paths")?;
     let database = Database::open(&paths).context("failed to initialize database")?;
-    let platform = LinuxPlatform::detect();
-    let status = platform.status();
+    let config = AppConfig::load_or_create(&paths).context("failed to load configuration")?;
+    let extension = GnomeExtension::connect();
     let session_type = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_owned());
     let shell_version = command_line("gnome-shell", &["--version"]);
     let extension_info = command_output("gnome-extensions", &["info", EXTENSION_UUID]);
@@ -18,10 +25,12 @@ pub(crate) fn run() -> Result<()> {
     let extension_state = field(&extension_info, "State:").unwrap_or("unavailable");
     let pkg_config = command_line("pkg-config", &["--modversion", "xkbcommon-x11"]);
     let library_path = env::var("LIBRARY_PATH").unwrap_or_else(|_| "unset".to_owned());
+    let (owner_pid, supervisor) = daemon_owner();
 
+    // The extension is optional, so only a non-Wayland session is a warning.
     println!(
         "doctor.status={}",
-        if session_type == "wayland" && status.available {
+        if session_type == "wayland" {
             "ok"
         } else {
             "warning"
@@ -30,31 +39,62 @@ pub(crate) fn run() -> Result<()> {
     println!("session.type={session_type}");
     println!("session.wayland={}", session_type == "wayland");
     println!("shell.version={shell_version}");
+    println!("window.lifecycle=remap");
     println!("extension.uuid={EXTENSION_UUID}");
     println!("extension.package_version={package_version}");
     println!("extension.state={extension_state}");
+    match &extension {
+        Ok(extension) => {
+            println!(
+                "extension.protocol_version={}",
+                extension.protocol_version()
+            );
+            println!(
+                "extension.capabilities={}",
+                extension.capabilities().join(",")
+            );
+        }
+        Err(error) => {
+            println!("extension.protocol_version=unavailable");
+            println!("extension.detail={}", one_line(&error.to_string()));
+        }
+    }
+    let extension = extension.ok();
+    let has = |capability| {
+        extension
+            .as_ref()
+            .is_some_and(|extension| extension.has_capability(capability))
+    };
+    println!("appearance.mode={}", config.appearance.mode.as_str());
     println!(
-        "platform.protocol_version={}",
-        status
-            .protocol_version
-            .map_or_else(|| "unavailable".to_owned(), |version| version.to_string())
-    );
-    println!(
-        "platform.capabilities={}",
-        if status.capabilities.is_empty() {
-            "none".to_owned()
-        } else {
-            status.capabilities.join(",")
+        "appearance.blur={}",
+        match (
+            config.appearance.mode.wants_blur(),
+            has(WINDOW_STYLE_CAPABILITY)
+        ) {
+            (false, _) => "disabled",
+            (true, true) => "active",
+            (true, false) => "unavailable",
         }
     );
-    println!("platform.available={}", status.available);
-    println!("platform.detail={}", one_line(&status.detail));
+    println!("daemon.pid={owner_pid}");
+    println!("daemon.supervisor={supervisor}");
+    let window_list = extension
+        .as_ref()
+        .filter(|_| has(LAUNCHER_SUPERVISOR_CAPABILITY))
+        .map_or_else(
+            || "unknown".to_owned(),
+            |extension| {
+                extension.launcher_state(APP_ID).map_or_else(
+                    |_| "unavailable".to_owned(),
+                    |state| state.window.as_str().to_owned(),
+                )
+            },
+        );
+    println!("window.list={window_list}");
     println!(
-        "window.backend={}",
-        match status.backend {
-            BackendKind::GnomeShell => "gnome-shell",
-            BackendKind::ProcessRestart => "process-restart",
-        }
+        "window.hide_on_focus_loss={}",
+        config.window.hide_on_focus_loss
     );
     print_path("config", &paths.config_dir);
     print_path("state", &paths.state_dir);
@@ -67,6 +107,27 @@ pub(crate) fn run() -> Result<()> {
     println!("build.xkbcommon_x11={pkg_config}");
     println!("build.library_path={}", one_line(&library_path));
     Ok(())
+}
+
+/// Reports the PID owning the application name and who supervises it, read
+/// from the environment the GNOME extension sets on its daemon.
+fn daemon_owner() -> (String, String) {
+    let pid = Connection::session().ok().and_then(|connection| {
+        let proxy = DBusProxy::new(&connection).ok()?;
+        let name = BusName::try_from(APP_BUS_NAME).ok()?;
+        proxy.get_connection_unix_process_id(name).ok()
+    });
+    let Some(pid) = pid else {
+        return ("none".to_owned(), "none".to_owned());
+    };
+    let supervised = std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+        let expected = format!("{SUPERVISOR_ENV}={GNOME_SUPERVISOR}");
+        environ
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == expected.as_bytes())
+    });
+    let supervisor = if supervised { GNOME_SUPERVISOR } else { "none" };
+    (pid.to_string(), supervisor.to_owned())
 }
 
 fn print_path(name: &str, path: &Path) {
@@ -83,8 +144,10 @@ fn command_line(program: &str, arguments: &[&str]) -> String {
 }
 
 fn command_output(program: &str, arguments: &[&str]) -> String {
+    // Parsed fields such as `Version:` are translated in non-English locales.
     Command::new(program)
         .args(arguments)
+        .env("LC_ALL", "C")
         .output()
         .ok()
         .filter(|output| output.status.success())

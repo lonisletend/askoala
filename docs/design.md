@@ -1,7 +1,7 @@
 # Askoala 设计与可行性报告
 
 文档状态：已评审基线  
-最后更新：2026-08-05  
+最后更新：2026-11-15  
 目标平台：Fedora 42、GNOME、Wayland  
 主要技术栈：Rust、GPUI
 
@@ -30,7 +30,7 @@ Raycast。主程序只负责窗口、输入、展示、插件生命周期和受�
 | GPUI 输入、列表、明细和面板 | 已验证可行 | GPUI API 变化较快，需要固定 revision |
 | 半透明窗口 | 已验证可行 | GPUI alpha surface 在 Fedora 42 正常合成 |
 | 窗口后方真实模糊 | 已验证有条件可行 | GNOME 没有标准协议，由 Shell 扩展实现 |
-| `askoala --toggle` 唤醒 | 已验证有条件可行 | GNOME 扩展路径可靠；无扩展时使用进程重启 fallback |
+| `askoala --toggle` 唤醒 | 已验证可行 | 常驻进程，隐藏时销毁窗口、显示时新建；GPUI 需一行补丁 |
 | XDG 应用发现和启动 | 可行 | 应遵循 Desktop Entry 规范并通过 GIO 启动 |
 | Rust 第三方插件 | 可行 | 应使用独立进程协议，不加载 Rust 动态库 |
 | 后台剪贴板历史 | 已验证有条件可行 | GNOME 扩展监听 selection，缺失时仅 copy-only |
@@ -38,18 +38,17 @@ Raycast。主程序只负责窗口、输入、展示、插件生命周期和受�
 
 结论是采用双层实现：
 
-1. 主程序、插件和 SDK 使用 Rust；界面使用 GPUI。
-2. Fedora GNOME 的正式平台桥接扩展使用 JavaScript，提供可靠窗口控制、真实
-   模糊、剪贴板监听、原焦点记录和粘贴注入等桌面特权能力；扩展缺失时降级。
+1. 主程序、插件和 SDK 使用 Rust；界面使用 GPUI（`vendor/gpui` 带一行补丁）。
+2. GNOME Shell 扩展是可选增强：把窗口排除出 Dock 和 Alt+Tab、居中、真实模糊，
+   以及后续的剪贴板监听和粘贴注入。窗口的显示、隐藏和焦点不经过扩展。
 
-没有扩展时必须提供明确的兼容模式：窗口使用半透明纯色；隐藏时结束当前进程，
-下次调用由 D-Bus/systemd 重新创建；剪贴板插件只读取当前可用内容；选择历史后
-至少能写入剪贴板，无法注入时由用户手动粘贴。
+没有扩展时：窗口仍然常驻唤醒，显示期间出现在 Dock 中，位置由 Mutter 决定，
+背景为半透明纯色；剪贴板插件只读取当前可用内容，选择历史后只写入剪贴板。
 
 ## 3. 设计原则
 
-- **常驻优先**：GNOME 扩展可用时主进程在登录后启动，窗口预创建并以最小化
-  状态常驻；降级模式允许隐藏时退出。
+- **常驻优先**：主进程登录后常驻；隐藏即销毁窗口，显示时新建，与 GTK4/Qt
+  启动器在 GNOME Wayland 上的做法一致（`docs/research-wayland-launchers.md`）。
 - **插件隔离**：内置与第三方功能都走同一套协议，插件崩溃不带崩主程序。
 - **宿主渲染**：插件返回声明式数据，不能注入 GPUI 组件或任意宿主代码。
 - **能力代理**：应用启动、剪贴板、存储、通知等敏感操作由宿主授权并执行。
@@ -62,7 +61,7 @@ Raycast。主程序只负责窗口、输入、展示、插件生命周期和受�
 ```text
 GNOME custom shortcut
   -> askoala --toggle [--plugin ID] [--query TEXT]
-  -> D-Bus: io.askoala.App
+  -> D-Bus: com.lonestack.askoala.App
   -> resident daemon / GPUI window
        |-- session and input router
        |-- declarative view renderer
@@ -74,7 +73,7 @@ GNOME custom shortcut
        |-- SQLite / cache / settings
        `-- Linux platform adapter
              |-- XDG / GIO / xdg-activation
-             `-- GNOME Shell platform bridge / explicit fallback
+             `-- optional GNOME Shell extension
 ```
 
 ### 4.1 主进程
@@ -105,23 +104,25 @@ askoala doctor
 ```
 
 `askoala --toggle` 只作为短生命周期 D-Bus 客户端。服务未运行时由 D-Bus
-或 systemd user service 激活。主程序拥有 `io.askoala.App`；正式 GNOME 扩展使用
-独立的 `io.askoala.Platform.Gnome`，避免应用单实例接口和平台特权接口耦合。
+或 systemd user service 激活。主程序拥有 `com.lonestack.askoala.App`；正式 GNOME 扩展使用
+独立的 `com.lonestack.askoala.Platform.Gnome`，避免应用单实例接口和平台特权接口耦合。
 扩展包版本、D-Bus 协议版本和 capability 集合分别管理。
 
-CLI 将 `XDG_ACTIVATION_TOKEN` 作为调用参数交给主进程。在受支持的 GNOME 环境
-中，主进程通过平台适配层调用 Shell 扩展完成窗口无动画最小化/恢复、居中和
-激活。窗口已经显示时再次调用 toggle 应隐藏窗口；所有窗口命令由主进程串行化，
-服务冷启动期间收到的命令在 GPUI 窗口创建和平台握手完成后执行。
+所有窗口命令和平台事件进入同一个有界队列，由 GPUI 主线程按到达顺序处理；
+主线程等待队列而非轮询，空闲时不唤醒。
 
-登录启动时，平台扩展应在目标窗口首次可见前完成最小化，避免常驻预创建造成
-窗口闪现。扩展不可用时登录启动不创建无法隐藏的窗口，等待首次 CLI/D-Bus 调用。
+扩展具备 `launcher-supervisor-v1` 时由扩展通过 `Meta.WaylandClient` 启动并监管
+daemon（环境变量 `ASKOALA_SUPERVISOR=gnome-shell`），崩溃后 1 秒重启，60 秒内最多
+5 次。只有这样启动的 daemon，其窗口才能被排除出 Dock 和 Alt+Tab。没有扩展时
+daemon 由 D-Bus/systemd 在首次调用时激活，之后同样常驻。systemd unit 不随登录
+自启：
 
-GPUI 0.2.2 的 Linux `App::hide()` 为空操作，且其 Wayland 激活路径不能消费由
-CLI 转交的 token。因此无扩展模式不保留无法恢复的隐藏窗口：执行 hide 后退出
-进程并释放 D-Bus name，下次调用重新激活服务并创建窗口。该模式保留应用搜索，
-但不承诺常驻唤醒延迟、后台剪贴板或确定性跨进程激活。首版不维护 GPUI 私有
-补丁，平台适配层保留未来切换到上游修复或标准协议实现的边界。
+- 受监管 daemon 以 `ReplaceExisting` 获取 `com.lonestack.askoala.App`；其他 daemon
+  以 `AllowReplacement` 获取，收到 `NameLost` 后退出。
+- 未受监管的 daemon 在启动时以及扩展取得总线名时调用 `EnsureLauncher`，随后
+  10 秒内对请求回复 `restart-required`；CLI 等待原回复者释放名称后重发，由受监管
+  daemon 处理。10 秒内未被接管则继续以未受监管方式运行。
+- 扩展禁用（含锁屏）时结束受监管 daemon；重新启用时再次启动。
 
 GNOME 自定义快捷键可绑定：
 
@@ -134,19 +135,31 @@ askoala --toggle --plugin plugin
 ### 4.3 窗口模型
 
 使用无边框普通 `xdg_toplevel`。不以 `wlr-layer-shell` 为基础，因为 GNOME
-不原生支持该协议。窗口状态机为：
+不原生支持该协议。daemon 最多持有一个窗口：
 
-```text
-ResidentMinimized -> Showing -> Visible -> Hiding -> ResidentMinimized
-                                  |  |
-                                  |  `-> Detail / Action / Panel
-                                  `-> SwitchingPlugin
-```
+| 请求 | 无窗口 | 有窗口 |
+| --- | --- | --- |
+| show / invoke | 新建窗口并聚焦输入框 | 应用请求并重新聚焦 |
+| toggle | 新建窗口 | 销毁窗口 |
+| hide | 无操作 | 销毁窗口 |
 
-`ResidentMinimized` 只用于 GNOME 扩展后端，不关闭唯一 GPUI 窗口；扩展缺失时
-`Hiding` 转为进程退出。Shell 扩展执行 compositor 窗口操作，Rust 状态机串行化
-请求并处理后端断连。窗口展示时恢复输入和选中项，或者根据配置清空。失焦默认
-无动画隐藏，可配置关闭；位置记忆和显示器选择也作为设置。
+Esc 和失焦（`window.hide_on_focus_loss`，默认开启）同样销毁窗口。查询文本由
+daemon 保存并在下次显示时恢复，`window.clear_query_on_hide` 可改为清空。
+
+选择这一模型的依据：
+
+- 销毁窗口后 Mutter 不再有对应 `MetaWindow`，隐藏期间不出现在 Dock、Alt+Tab 和
+  概览。
+- 新建窗口在 Mutter 默认 `smart` 焦点模式下直接获得焦点，不需要 xdg-activation
+  token；GNOME 48 的自定义快捷键本来也不传 token。
+- 不使用最小化：GPUI 无法恢复已最小化窗口的焦点，Mutter 也禁止最小化
+  skip-taskbar 窗口。在扩展 v4 中每次最小化前后切换 skip-taskbar 导致 gnome-shell
+  泄漏概览克隆并 abort。
+
+GPUI 0.2.2 在 Linux 上关闭最后一个窗口时停止事件循环。`vendor/gpui` 去掉了这一
+行为，`App::quit` 仍然退出；补丁记录在 `vendor/gpui-askoala.patch`。实测见
+`spikes/remap-spike/README.md`：显示到首帧 p50 约 50–70 ms，到获得焦点约
+75–100 ms，300 次 toggle 后 gnome-shell 无错误、开销不累积。
 
 ## 5. UI 设计
 
@@ -169,6 +182,13 @@ ResidentMinimized -> Showing -> Visible -> Hiding -> ResidentMinimized
 
 不能通过屏幕截图模拟实时模糊，因为 ScreenCast Portal 会引入授权、延迟和
 隐私问题。Shell 扩展实现依赖 GNOME/Mutter API，需要按 GNOME 主版本维护。
+
+纯 GPUI 无法在 GNOME 上实现背景模糊：GPUI 的 `Blurred` 依赖 KDE
+`org_kde_kwin_blur_manager`，GNOME 48 不提供该协议，也不提供标准背景效果协议。
+扩展通过 `window-style-v1` 的 `ConfigureWindows(app_id, blur)` 在每个新窗口的 actor 上挂
+`Shell.BlurEffect`（BACKGROUND、radius 28、brightness 0.82）。模糊覆盖整个窗口，
+因此面板铺满窗口不留透明边距；模糊时面板 alpha 为 0.55，半透明 fallback 为
+0.88 以保证可读性。
 
 ### 5.3 键盘交互
 
@@ -318,24 +338,32 @@ GNOME 完整后端流程：
 
 ## 9. GNOME Shell 扩展
 
-扩展是 Fedora GNOME 的正式平台适配器，但安装或运行失败时主程序可以降级；
-扩展不包含搜索或业务逻辑。职责限制为：
+扩展是可选增强，不包含搜索或业务逻辑，也从不显示、隐藏或最小化 Askoala 窗口。
+职责限制为：
 
-- 无动画最小化、恢复、居中和激活 Askoala 窗口，实现确定性的常驻 toggle。
-- 默认在 Askoala 失焦后隐藏，并接受主程序同步的配置。
-- 为 Askoala 窗口启用 GNOME 合成器模糊效果。
-- 监听剪贴板 owner/content 变化。
-- 记录唤醒前的焦点窗口。
-- 在明确请求后恢复目标并执行粘贴。
-- 通过 `io.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小 D-Bus 接口。
+- 通过 `Meta.WaylandClient` 启动并监管 daemon，并在其每个新窗口创建时调用一次
+  `hide_from_window_list`，使窗口不进入 Dock、Alt+Tab 和概览。
+- 在新窗口首次显示前将其居中到当前显示器，并按配置挂背景模糊。
+- P6：监听剪贴板 owner/content 变化、记录唤醒前的焦点窗口、在明确请求后恢复
+  目标并执行粘贴。
+- 通过 `com.lonestack.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小
+  D-Bus 接口。
 
-首版基础 capability 为 `window-control-v1` 和 `focus-policy-v1`；P6 再增加
-`blur-v1`、`clipboard-feed-v1` 和 `paste-v1`。调用方不能只依赖扩展包版本判断
-能力，必须同时检查 D-Bus 协议版本和 capability。
+协议版本 2，扩展包版本 6：
 
-扩展使用 GNOME 私有 API，必须声明支持的 Shell 版本。应用需要监听 D-Bus name
-owner 变化，在扩展禁用、重启或协议不兼容时进入 fallback。GNOME Shell 会缓存
-扩展 ES module；升级扩展后若无法热加载，安装流程必须明确提示重新登录。
+| 方法 | 签名 | capability |
+| --- | --- | --- |
+| `Ping` | `() -> u` | 基础 |
+| `GetCapabilities` | `() -> as` | 基础 |
+| `EnsureLauncher` | `() -> b` | `launcher-supervisor-v1` |
+| `GetLauncherState` | `(s app_id) -> (b running, s pid, s window)`，window 为 `missing`/`listed`/`hidden` | `launcher-supervisor-v1` |
+| `ConfigureWindows` | `(s app_id, b blur) -> b` | `window-style-v1` |
+
+调用方不能只依赖扩展包版本判断能力，必须同时检查协议版本和 capability。daemon
+监听扩展总线名的 owner 变化，扩展重新出现时重新配置并尝试移交给受监管 daemon。
+
+扩展使用 GNOME 私有 API，必须声明支持的 Shell 版本。GNOME Shell 会缓存扩展
+ES module；升级扩展后若无法热加载，安装流程必须明确提示重新登录。
 
 ## 10. 数据、目录与配置
 
@@ -407,14 +435,15 @@ packaging/rpm
 | 风险 | 影响 | 控制措施 |
 | --- | --- | --- |
 | GPUI Linux API 或透明窗口不满足要求 | 高 | 固定 revision，隔离 UI crate，阶段 0 验证 |
-| xdg-activation 无法稳定传递 | 高 | GNOME 扩展负责常驻 toggle；token 仅作无扩展 fallback |
+| xdg-activation 无法稳定传递 | 高 | 每次显示新建窗口，由 Mutter 焦点策略授予焦点，不依赖 token |
 | GNOME blur 私有 API 变化 | 中高 | 扩展版本化，fallback 为半透明 |
 | GNOME 扩展升级需重新登录 | 中 | 协议兼容检测、安装提示和升级验收 |
 | 剪贴板监听或注入不稳定 | 高 | 多后端、copy-only fallback、阶段 0 验证 |
 | 插件协议过度设计 | 中 | 首版只支持三种视图和必要 host calls |
 | 第三方插件安全 | 高 | 权限代理、bubblewrap、限制和熔断 |
 
-阶段 0 已确认 GPUI 0.2.2 不能独立完成 Linux 隐藏和可靠的跨进程激活。首版选择
-GNOME 扩展作为目标平台的窗口控制后端，不维护 GPUI fork；如果后续上游补齐
-相应 API，再通过平台适配层切换。输入法、透明窗口、多显示器、混合 DPI、模糊、
-剪贴板和常驻窗口路径均已通过 Fedora 42 实机验证。
+阶段 0 已确认 GPUI 0.2.2 不能独立完成 Linux 隐藏和可靠的跨进程激活。P1 后的
+调研（`docs/research-wayland-launchers.md`）表明主流启动器都以销毁/新建窗口实现
+隐藏，因此不再用扩展控制窗口，改为在 `vendor/gpui` 中维护一行补丁；上游提供
+无窗口常驻能力后移除。输入法、透明窗口、多显示器、混合 DPI、模糊和剪贴板路径
+已通过 Fedora 42 实机验证。

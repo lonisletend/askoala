@@ -15,12 +15,16 @@ install -m 0755 target/debug/askoala "$BIN_PATH"
 sed "s|/usr/bin/askoala|${BIN_PATH}|g" \
     packaging/systemd/askoala.service >"${SYSTEMD_DIR}/askoala.service"
 sed "s|/usr/bin/askoala|${BIN_PATH}|g" \
-    packaging/dbus/io.askoala.App.service >"${DBUS_DIR}/io.askoala.App.service"
+    packaging/dbus/com.lonestack.askoala.App.service >"${DBUS_DIR}/com.lonestack.askoala.App.service"
+
+# Identifiers moved from io.askoala to com.lonestack.askoala on 2026-11-10.
+rm -f "${DBUS_DIR}/io.askoala.App.service"
 
 systemctl --user daemon-reload
-systemctl --user enable askoala.service
+# The unit has no [Install] section; drop links left by older installs.
+systemctl --user disable askoala.service 2>/dev/null || true
 
 printf 'Installed development binary: %s\n' "$BIN_PATH"
 printf 'Installed systemd unit: %s\n' "${SYSTEMD_DIR}/askoala.service"
-printf 'Installed D-Bus activation: %s\n' "${DBUS_DIR}/io.askoala.App.service"
-printf 'Run `askoala --toggle` to activate it, or log in again to test hidden startup.\n'
+printf 'Installed D-Bus activation: %s\n' "${DBUS_DIR}/com.lonestack.askoala.App.service"
+printf 'With the GNOME extension enabled it starts the daemon; otherwise `askoala --toggle` activates it.\n'

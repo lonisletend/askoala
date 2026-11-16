@@ -1,30 +1,84 @@
+mod text_input;
+
 use askoala_core::CommandRequest;
 use gpui::{
-    App, Bounds, Context, FocusHandle, Focusable, Render, SharedString, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
-    WindowOptions, div, hsla, prelude::*, px, size,
+    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, Render,
+    SharedString, Subscription, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, hsla, prelude::*, px,
+    size,
 };
 
-pub const APP_ID: &str = "io.askoala.Askoala";
+use text_input::TextInput;
+
+pub const APP_ID: &str = "com.lonestack.askoala";
 const WINDOW_WIDTH: f32 = 720.0;
 const WINDOW_HEIGHT: f32 = 360.0;
+/// Panel opacity over a compositor blur; low enough for the blur to show.
+const BLURRED_PANEL_ALPHA: f32 = 0.55;
+/// Panel opacity without blur; high enough to keep text readable over any
+/// background.
+const TRANSLUCENT_PANEL_ALPHA: f32 = 0.88;
+
+actions!(askoala_launcher, [Dismiss]);
+
+/// Emitted when the user dismisses the window; the daemon then destroys it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LauncherEvent {
+    /// Escape was pressed.
+    Dismissed,
+    /// Another window took focus and `hide_on_focus_loss` is enabled.
+    FocusLost,
+}
 
 pub struct LauncherView {
-    focus_handle: FocusHandle,
+    input: Entity<TextInput>,
     plugin: SharedString,
-    query: SharedString,
     backend: SharedString,
+    panel_alpha: f32,
+    was_active: bool,
+    _activation: Option<Subscription>,
 }
+
+impl EventEmitter<LauncherEvent> for LauncherView {}
 
 impl LauncherView {
     #[must_use]
-    pub fn new(backend: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+    pub fn new(options: &LauncherOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let activation = options.hide_on_focus_loss.then(|| {
+            cx.observe_window_activation(window, |view, window, cx| {
+                // Only a window that was focused can lose focus; this ignores
+                // the inactive state before the compositor first activates it.
+                if window.is_window_active() {
+                    view.was_active = true;
+                } else if view.was_active {
+                    view.was_active = false;
+                    cx.emit(LauncherEvent::FocusLost);
+                }
+            })
+        });
         Self {
-            focus_handle: cx.focus_handle(),
+            input: cx.new(|cx| TextInput::new("Search applications and commands", cx)),
             plugin: "launch".into(),
-            query: "".into(),
-            backend: backend.into(),
+            backend: options.backend.clone(),
+            panel_alpha: if options.blurred {
+                BLURRED_PANEL_ALPHA
+            } else {
+                TRANSLUCENT_PANEL_ALPHA
+            },
+            was_active: false,
+            _activation: activation,
         }
+    }
+
+    /// Current query text, kept by the daemon across window instances.
+    #[must_use]
+    pub fn query(&self, cx: &App) -> SharedString {
+        self.input.read(cx).text()
+    }
+
+    #[allow(clippy::unused_self, reason = "GPUI action listeners take &mut self")]
+    fn dismiss(&mut self, _: &Dismiss, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(LauncherEvent::Dismissed);
     }
 
     pub fn apply_request(&mut self, request: &CommandRequest, cx: &mut Context<Self>) {
@@ -32,34 +86,31 @@ impl LauncherView {
             self.plugin = plugin.clone().into();
         }
         if let Some(query) = &request.query {
-            self.query = query.clone().into();
+            let query = query.clone();
+            self.input.update(cx, |input, cx| input.set_text(query, cx));
         }
         cx.notify();
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        self.focus_handle.focus(window);
+    pub fn focus(&self, window: &mut Window, cx: &App) {
+        self.input.read(cx).focus(window);
     }
 }
 
 impl Focusable for LauncherView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
     }
 }
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = if self.query.is_empty() {
-            SharedString::from("Search applications and commands")
-        } else {
-            self.query.clone()
-        };
-
+        // The panel fills the surface: the compositor blurs the whole window, so
+        // a transparent margin would show as a square blurred band.
         div()
-            .track_focus(&self.focus_handle(cx))
+            .key_context("AskoalaLauncher")
+            .on_action(cx.listener(Self::dismiss))
             .size_full()
-            .p_3()
             .text_color(hsla(0.0, 0.0, 0.95, 1.0))
             .child(
                 div()
@@ -70,8 +121,7 @@ impl Render for LauncherView {
                     .rounded_md()
                     .border_1()
                     .border_color(hsla(0.0, 0.0, 1.0, 0.16))
-                    .bg(hsla(0.58, 0.08, 0.10, 0.60))
-                    .shadow_md()
+                    .bg(hsla(0.58, 0.08, 0.10, self.panel_alpha))
                     .child(
                         div()
                             .h(px(64.0))
@@ -81,8 +131,7 @@ impl Render for LauncherView {
                             .items_center()
                             .border_b_1()
                             .border_color(hsla(0.0, 0.0, 1.0, 0.12))
-                            .text_lg()
-                            .child(query),
+                            .child(self.input.clone()),
                     )
                     .child(
                         div()
@@ -114,31 +163,59 @@ impl Render for LauncherView {
     }
 }
 
-/// Opens the resident launcher window.
+/// Registers UI key bindings; call once before opening the launcher window.
+pub fn init(cx: &mut App) {
+    text_input::bind_keys(cx);
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some("AskoalaLauncher"))]);
+}
+
+/// Per-window settings chosen by the daemon.
+#[derive(Clone, Debug)]
+pub struct LauncherOptions {
+    /// Diagnostic label shown in the footer.
+    pub backend: SharedString,
+    /// The compositor blurs behind the window.
+    pub blurred: bool,
+    pub hide_on_focus_loss: bool,
+}
+
+/// Opens a new launcher window with `request` applied and the input focused.
+///
+/// The daemon opens one window per show and destroys it on hide.
 ///
 /// # Errors
 ///
 /// Returns an error when GPUI cannot create the native window.
 pub fn open_launcher_window(
     cx: &mut App,
-    backend: impl Into<SharedString>,
-    focus: bool,
+    options: LauncherOptions,
+    query: SharedString,
+    request: &CommandRequest,
 ) -> anyhow::Result<WindowHandle<LauncherView>> {
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
-    let backend = backend.into();
+    let request = request.clone();
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             window_background: WindowBackgroundAppearance::Transparent,
-            focus,
+            focus: true,
             show: true,
             kind: WindowKind::Normal,
-            is_movable: true,
+            is_movable: false,
             app_id: Some(APP_ID.to_owned()),
             window_decorations: Some(WindowDecorations::Client),
             ..Default::default()
         },
-        move |_window, cx| cx.new(|cx| LauncherView::new(backend, cx)),
+        move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = LauncherView::new(&options, window, cx);
+                view.input.update(cx, |input, cx| input.set_text(query, cx));
+                view.apply_request(&request, cx);
+                view
+            });
+            view.read(cx).focus(window, cx);
+            view
+        },
     )
 }

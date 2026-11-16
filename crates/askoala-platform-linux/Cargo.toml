@@ -7,7 +7,6 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-askoala-core = { path = "../askoala-core" }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
