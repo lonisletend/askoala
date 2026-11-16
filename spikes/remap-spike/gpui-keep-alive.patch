@@ -1,0 +1,13 @@
+--- a/src/platform/linux/wayland/client.rs	2006-07-24 09:21:28.000000000 +0800
++++ b/src/platform/linux/wayland/client.rs	2026-11-14 18:39:35.540332799 +0800
+@@ -384,7 +384,9 @@
+         {
+             state.keyboard_focused_window = Some(window);
+         }
+-        if state.windows.is_empty() {
++        // Askoala: keep the event loop alive without windows so a resident
++        // launcher can unmap its window on hide and open a new one on show.
++        if state.windows.is_empty() && std::env::var_os("GPUI_KEEP_ALIVE_WITHOUT_WINDOWS").is_none() {
+             state.common.signal.stop();
+         }
+     }

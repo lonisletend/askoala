@@ -1,0 +1,17 @@
+[package]
+name = "askoala-remap-spike"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Standalone so the GPUI patch below does not leak into the main workspace.
+[workspace]
+
+[dependencies]
+futures = "0.3.33"
+gpui = { version = "=0.2.2", default-features = false, features = ["wayland"] }
+
+# Created by ./prepare from the registry copy plus gpui-keep-alive.patch.
+[patch.crates-io]
+gpui = { path = "../../target/gpui-patched" }

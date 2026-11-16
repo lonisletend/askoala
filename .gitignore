@@ -1,5 +1,6 @@
 # Cargo and rustfmt
 /target/
+spikes/remap-spike/target/
 debug/
 **/*.rs.bk
 *.pdb
