@@ -13,17 +13,7 @@ use crate::{
     view::{Icon, Status, View, ViewUpdate},
 };
 
-/// How a command treats the text after its alias.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ArgumentMode {
-    /// The command ignores the input text.
-    None,
-    /// Input filters or parameterizes the command; empty is fine.
-    #[default]
-    Optional,
-    /// Nothing is queried until the user types an argument.
-    Required,
-}
+pub use askoala_protocol::ArgumentMode;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CommandInfo {

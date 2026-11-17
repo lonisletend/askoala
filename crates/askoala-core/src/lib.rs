@@ -6,7 +6,7 @@ pub mod provider;
 pub mod router;
 pub mod session;
 mod state;
-pub mod view;
+pub use askoala_protocol::view;
 
 pub use command::{CommandRequest, WindowAction};
 pub use config::{AppConfig, AppearanceConfig, AppearanceMode, WindowConfig};

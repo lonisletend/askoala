@@ -1,12 +1,13 @@
 //! Declarative views that providers return and the host renders
-//! (`docs/design.md` section 6.4). Serializable so P3 can send them over the
-//! plugin protocol unchanged.
+//! (`docs/design.md` section 6.4). Built-in providers use them directly and
+//! external plugins send them over the protocol unchanged.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Icon {
     /// One or two characters drawn in a tinted square.
     Glyph(String),
@@ -15,6 +16,7 @@ pub enum Icon {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActionKind {
     /// Enter another command, e.g. from a launch result.
     OpenCommand { command: String },
@@ -63,6 +65,7 @@ impl Action {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Detail {
     /// Plain text; wrapped by the host.
     pub body: String,
@@ -70,6 +73,7 @@ pub struct Detail {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ListItem {
     pub id: String,
     pub title: String,
@@ -84,6 +88,7 @@ pub struct ListItem {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ListView {
     pub items: Vec<ListItem>,
     /// Replaces the default "No results" text.
@@ -93,6 +98,7 @@ pub struct ListView {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DetailView {
     pub title: String,
     pub detail: Detail,
@@ -100,12 +106,14 @@ pub struct DetailView {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum View {
     List(ListView),
     Detail(DetailView),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     /// More updates for this query will follow.
     Loading,

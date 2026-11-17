@@ -2,7 +2,7 @@
 
 文档状态：执行中  
 最后更新：2026-11-15  
-总体状态：P0、P1、P2 已完成，下一步进入 P3
+总体状态：P0–P3 已完成，下一步进入 P4
 
 ## 1. 计划规则
 
@@ -22,7 +22,7 @@
 | P0 | 高风险技术验证 | 3-5 天 | 已完成 | GPUI/Wayland/GNOME spike 报告 |
 | P1 | 工程基础、单实例与平台桥接 | 1.5-2 周 | 已完成 | workspace、CLI、D-Bus、GNOME 窗口桥接 |
 | P2 | UI 外壳与会话路由 | 1-2 周 | 已完成 | 可唤醒的输入、列表、明细、面板 |
-| P3 | 插件协议、SDK 与运行时 | 2 周 | 待开始 | 外部插件协议、监管、mock plugin |
+| P3 | 插件协议、SDK 与运行时 | 2 周 | 已完成 | 外部插件协议、监管、mock plugin |
 | P4 | launch 插件 | 1-2 周 | 待开始 | 应用/插件索引、搜索、启动、刷新 |
 | P5 | plugin 管理插件 | 1 周 | 待开始 | 安装、启停、权限、快捷键命令 |
 | P6 | clip-stack 与 GNOME 增强能力 | 1.5-2 周 | 待开始 | 历史记录、回填、模糊增强 |
@@ -127,21 +127,26 @@ Panel 视图推迟到 P5 按需实现；窗口固定尺寸，不做动态高度�
 
 目标：让独立 Rust 插件可靠地驱动 P2 的全部 UI。
 
+2026-11-17 按调研结论调整范围：外部插件进程适配到 P2 的进程内 `Provider`
+接口；每次渲染发送完整视图，不做增量 `patch`；首版授权即 manifest 声明，
+用户撤销与授权存储随 P5 插件管理实现；bubblewrap 沙箱仍在 P7。
+
 任务：
 
-- [ ] 定义 manifest v1、协议 v1 和兼容性规则。
-- [ ] 实现 JSON-RPC framing、请求关联、取消和超时。
-- [ ] 实现 `render`、`patch`、action 和 host call 类型。
-- [ ] 实现插件发现、启动、停止、重启、退避和熔断。
-- [ ] 实现 stdout 协议流与 stderr 日志隔离。
-- [ ] 实现消息大小、节点数、文本长度和并发限制。
-- [ ] 实现能力声明、授权存储和 host capability broker。
-- [ ] 发布 workspace 内的 Rust SDK 和插件模板。
-- [ ] 编写 mock plugin 与协议一致性测试。
-- [ ] 测试乱序响应、超时、异常退出、无效 JSON 和协议版本不兼容。
+- [x] 定义 manifest v1、协议 v1 和兼容性规则。
+- [x] 实现 Content-Length JSON-RPC framing、请求关联、取消和超时。
+- [x] 实现 `initialize`、`query`、`cancel`、`render`、`invoke`、`shutdown` 和
+  `host/call`。
+- [x] 实现插件发现、按需启动、退出检测、退避重启和崩溃熔断。
+- [x] 实现 stdout 协议流与 stderr 日志隔离。
+- [x] 实现消息大小、条目数、文本长度和单查询并发限制。
+- [x] 实现能力声明校验和 host capability broker（首个能力：`storage`）。
+- [x] 提供 workspace 内的 Rust SDK 和示例插件。
+- [x] 编写 mock plugin 与协议一致性测试。
+- [x] 测试乱序响应、超时、异常退出、无效 JSON 和协议版本不兼容。
 
-验收门槛：外部示例插件可以展示全部视图并调用获批能力；插件崩溃不影响
-主程序；旧 query 响应不能覆盖新结果；无权限调用被稳定拒绝。
+验收门槛：外部示例插件可以展示列表、明细、流式和错误状态并调用获批能力；
+插件崩溃不影响主程序；旧 query 响应不能覆盖新结果；无权限调用被稳定拒绝。
 
 ## 7. P4：launch 插件
 
@@ -271,12 +276,29 @@ cargo test --workspace --all-features
 | P1 自动验证 | 已完成 | 21 个测试及 fallback/systemd/并发冷启动端到端检查通过 |
 | P1 实机验收 | 已完成 | 19 项全部通过，记录见 `docs/p1-validation.md` |
 
-当前下一步：开始 P3 插件协议、SDK 与运行时，把外部插件进程适配到 P2 的
-`Provider` 接口。
+当前下一步：开始 P4 launch 插件，用真实的应用索引、搜索和启动替换 fake
+`launch`。
 
 ## 14. 进度日志
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
+
+### 2026-11-17（P3 插件协议、SDK 与运行时完成）
+
+- 阶段：P3 插件协议、SDK 与运行时，状态从“待开始”更新为“已完成”。
+- 完成：新增 `askoala-protocol`（视图模型从 core 移入、manifest v1 校验、
+  JSON-RPC 消息、Content-Length framing、限制检查）、`askoala-plugin-runtime`
+  （发现、按需启动常驻进程、只转发当前 query 的 render、invoke 超时、stderr 转
+  日志、退避重启与熔断、capability broker 与 `storage`）、`askoala-plugin-sdk`
+  和示例插件 `plugins/hello`；UI 的插件动作改为后台执行；`doctor` 列出插件；
+  `install-dev` 安装示例插件。
+- 验证：fmt、严格 clippy、65 个测试通过，其中 13 个用 mock 插件覆盖乱序响应、
+  崩溃退避、熔断、无效 JSON、超大消息/视图、协议不兼容、初始化与 invoke 超时、
+  权限允许与拒绝；锁屏状态下实机确认 daemon 发现并启动 hello，daemon 退出后
+  插件随之退出。
+- 实机：用户确认 hello 插件的列表与明细、流式结果、storage 计数跨窗口保留、
+  未授权能力被拒绝（-32001）均符合预期。
+- 阻塞：无。
 
 ### 2026-11-17（P2 UI 外壳与会话路由完成）
 

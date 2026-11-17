@@ -222,35 +222,51 @@ stdio 上的版本化协议通信。内置插件可以预启动并保持常驻�
 
 ```toml
 manifest_version = 1
-id = "clip-stack"
-name = "Clipboard History"
+id = "hello"
+name = "Hello"
+description = "Example plugin"
 version = "0.1.0"
 protocol = 1
-entrypoint = "bin/clip-stack"
+entrypoint = "bin/askoala-hello"
 argument_mode = "optional" # none | optional | required
-aliases = ["clip", "clipboard"]
-capabilities = ["clipboard.read", "clipboard.write", "input.paste", "storage"]
+aliases = ["hi"]
+icon = "H"                 # glyph；P4 起支持图标文件
+capabilities = ["storage"]
 ```
 
-系统插件位于 `/usr/share/askoala/plugins` 和 `/usr/libexec/askoala/plugins`；
-用户插件位于 `$XDG_DATA_HOME/askoala/plugins/<id>/<version>`。安装和升级必须
-使用临时目录校验后原子切换版本。
+校验规则：`id` 为小写字母、数字和 `-`，不能与内置命令重名；`entrypoint` 必须
+是插件目录内的相对路径且可执行；`protocol` 必须在宿主支持范围内；未知能力名
+视为错误。
+
+搜索顺序（先找到的 `id` 生效）：`ASKOALA_PLUGIN_PATH`（冒号分隔，开发用）、
+`$XDG_DATA_HOME/askoala/plugins/<id>/`、`$XDG_DATA_DIRS/*/askoala/plugins/<id>/`。
+带版本子目录的安装布局和原子升级由 P5 插件管理实现。
 
 ### 6.3 通信协议
 
-协议采用带 `Content-Length` framing 的双向 JSON-RPC 2.0。基础消息：
+协议 v1 是 stdio 上带 `Content-Length` framing 的 JSON-RPC 2.0；stdout 只承载
+协议，stderr 由宿主按行转为日志。每个插件一个常驻进程，首次查询时启动；宿主
+退出时管道关闭，插件读到 EOF 后退出。
 
-- `initialize`：协商协议版本、locale、主题和已授权能力。
-- `open_session` / `close_session`：创建和销毁一次插件交互。
-- `query_changed` / `cancel_query`：传递输入、光标和查询序号。
-- `render` / `patch`：完整视图或增量更新。
-- `invoke_action`：执行选中项、按钮或表单动作。
-- `request_refresh`：手动、定时或数据源变更刷新。
-- `host_call`：插件向宿主请求受控系统能力。
-- `set_input` / `switch_plugin` / `close_window`：受限的 UI 流程控制。
+| 方向 | 消息 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| 宿主 → 插件 | `initialize` | 请求 | 协议版本、宿主版本、已授权能力；5 秒内应答 |
+| 宿主 → 插件 | `query` | 通知 | `query_id`、`text`；新查询隐含取消旧查询 |
+| 宿主 → 插件 | `cancel` | 通知 | 显式取消 `query_id` |
+| 宿主 → 插件 | `invoke` | 请求 | `item_id`、`action_id` → `close`/`keep_open`/`refresh`；5 秒超时 |
+| 宿主 → 插件 | `shutdown` | 请求 | 正常退出 |
+| 插件 → 宿主 | `render` | 通知 | `query_id`、完整 `view`（可空）、`status`；可多次，最后一次非 loading |
+| 插件 → 宿主 | `host/call` | 请求 | `capability`、`method`、`params` |
 
-每次查询包含递增 `query_id`，每个渲染结果包含 `revision`。宿主丢弃过期响应，
-在新查询到来时发送取消消息。长操作通过 patch 流式返回，不阻塞输入。
+宿主只接受当前 `query_id` 的 `render`。限制：单条消息 4 MiB，列表 20 000 项，
+单个文本字段 16 KiB，每项 16 个 action；超限的 framing 视为协议错误并结束插件，
+超限的视图显示为错误。插件异常退出后当前查询显示错误，下次查询按 1、2、4…秒
+退避重启；60 秒内崩溃 5 次则熔断 60 秒。
+
+host call 只允许 manifest 声明过的能力，否则返回错误码 `-32001`。首版能力：
+
+- `storage`：`get`/`set`/`delete`，插件私有 JSON 键值，存于
+  `$XDG_DATA_HOME/askoala/plugin-data/<id>/storage.json`，总量 1 MiB。
 
 ### 6.4 声明式视图
 

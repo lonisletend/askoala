@@ -105,13 +105,19 @@ pub struct LauncherOptions {
     pub providers: Arc<ProviderSet>,
 }
 
+/// Messages from provider threads to the UI thread.
+enum Incoming {
+    Update(ViewUpdate),
+    Outcome(ActionOutcome),
+}
+
 pub struct LauncherView {
     input: Entity<TextInput>,
     session: Session,
     providers: Arc<ProviderSet>,
     /// Newest query id, read by provider threads to stop early.
     latest: Arc<AtomicU64>,
-    updates: mpsc::UnboundedSender<ViewUpdate>,
+    events: mpsc::UnboundedSender<Incoming>,
     list_scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     backend: SharedString,
@@ -148,13 +154,16 @@ impl LauncherView {
             }));
         }
 
-        let (updates, mut receiver) = mpsc::unbounded();
+        let (events, mut receiver) = mpsc::unbounded();
         cx.spawn(async move |view, cx| {
-            while let Some(update) = receiver.next().await {
-                let applied = view.update(cx, |view, cx| {
-                    if view.session.apply(update) {
-                        cx.notify();
+            while let Some(event) = receiver.next().await {
+                let applied = view.update(cx, |view, cx| match event {
+                    Incoming::Update(update) => {
+                        if view.session.apply(update) {
+                            cx.notify();
+                        }
                     }
+                    Incoming::Outcome(outcome) => view.finish_action(outcome, cx),
                 });
                 if applied.is_err() {
                     break;
@@ -168,7 +177,7 @@ impl LauncherView {
             session: Session::new(Arc::clone(options.providers.registry())),
             providers: Arc::clone(&options.providers),
             latest: Arc::new(AtomicU64::new(0)),
-            updates,
+            events,
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             backend: options.backend.clone(),
@@ -230,18 +239,17 @@ impl LauncherView {
                 item_id,
                 action_id,
             } => {
-                let outcome = self
-                    .providers
-                    .get(&command)
-                    .map_or(ActionOutcome::KeepOpen, |provider| {
-                        provider.invoke(&item_id, &action_id)
-                    });
-                match outcome {
-                    ActionOutcome::CloseWindow => cx.emit(LauncherEvent::ActionDone),
-                    ActionOutcome::KeepOpen => {}
-                    ActionOutcome::Refresh => {
-                        let effect = self.session.refresh();
-                        return self.perform(effect, cx);
+                // External plugins answer over IPC; never block the UI thread.
+                if let Some(provider) = self.providers.get(&command).cloned() {
+                    let events = self.events.clone();
+                    let spawned = thread::Builder::new()
+                        .name(format!("askoala-action-{command}"))
+                        .spawn(move || {
+                            let outcome = provider.invoke(&item_id, &action_id);
+                            let _ = events.unbounded_send(Incoming::Outcome(outcome));
+                        });
+                    if let Err(error) = spawned {
+                        warn!(%error, command, "failed to start provider action");
                     }
                 }
             }
@@ -257,17 +265,28 @@ impl LauncherView {
         cx.notify();
     }
 
+    fn finish_action(&mut self, outcome: ActionOutcome, cx: &mut Context<Self>) {
+        match outcome {
+            ActionOutcome::CloseWindow => cx.emit(LauncherEvent::ActionDone),
+            ActionOutcome::KeepOpen => {}
+            ActionOutcome::Refresh => {
+                let effect = self.session.refresh();
+                self.perform(effect, cx);
+            }
+        }
+    }
+
     fn spawn_query(&self, command: &str, args: String, query_id: u64) {
         let Some(provider) = self.providers.get(command).cloned() else {
             warn!(command, "no provider registered for command");
             return;
         };
-        let updates = self.updates.clone();
+        let events = self.events.clone();
         let cx = QueryContext::new(
             query_id,
             Arc::clone(&self.latest),
             Arc::new(move |update| {
-                let _ = updates.unbounded_send(update);
+                let _ = events.unbounded_send(Incoming::Update(update));
             }),
         );
         let spawned = thread::Builder::new()

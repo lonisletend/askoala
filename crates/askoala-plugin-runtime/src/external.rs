@@ -1,0 +1,523 @@
+//! Adapts one plugin process to the `Provider` interface.
+//!
+//! The process starts on the first query and stays running. A reader thread
+//! owns its stdout: it forwards `render` for the current query only, answers
+//! `host/call` through the capability broker and resolves responses. Any
+//! protocol violation or exit ends the process; the next query restarts it
+//! with backoff, and repeated crashes open a circuit breaker.
+
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use askoala_core::{
+    provider::{ActionOutcome, CommandInfo, Provider, QueryContext},
+    view::{Icon, Status},
+};
+use askoala_protocol::{
+    framing::{FrameError, read_frame, write_frame},
+    limits::check_view,
+    manifest::{Manifest, capability},
+    message::{
+        CancelParams, HostCallParams, Incoming, InitializeParams, InitializeResult, InvokeOutcome,
+        InvokeParams, InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, RpcError,
+        error_code, method, params,
+    },
+};
+use serde_json::Value;
+use tracing::{info, warn};
+
+use crate::storage::PluginStorage;
+
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
+const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+const CRASH_WINDOW: Duration = Duration::from_secs(60);
+const CRASH_LIMIT: usize = 5;
+const MAX_BACKOFF: Duration = Duration::from_secs(16);
+const MAX_LOG_LINE: usize = 4096;
+
+/// Host settings shared by all plugins.
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+    pub host_version: String,
+    /// `$XDG_DATA_HOME/askoala`; plugin storage lives below it.
+    pub data_dir: PathBuf,
+}
+
+pub struct ExternalPlugin {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    manifest: Manifest,
+    executable: PathBuf,
+    dir: PathBuf,
+    config: RuntimeConfig,
+    storage: PluginStorage,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    connection: Option<Arc<Connection>>,
+    crashes: Vec<Instant>,
+    /// Earliest time the next start may happen.
+    next_start: Option<Instant>,
+    /// Circuit breaker: no starts before this time.
+    open_until: Option<Instant>,
+}
+
+struct Connection {
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    pending: Mutex<HashMap<u64, mpsc::Sender<Result<Value, RpcError>>>>,
+    next_id: AtomicU64,
+    active: Mutex<Option<QueryContext>>,
+    alive: AtomicBool,
+}
+
+impl ExternalPlugin {
+    #[must_use]
+    pub fn new(dir: PathBuf, manifest: Manifest, config: &RuntimeConfig) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                executable: dir.join(&manifest.entrypoint),
+                storage: PluginStorage::new(&config.data_dir, &manifest.id),
+                dir,
+                manifest,
+                config: config.clone(),
+                state: Mutex::new(State::default()),
+            }),
+        }
+    }
+
+    /// Process id of the running plugin, for diagnostics and tests.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        let state = lock(&self.inner.state);
+        state
+            .connection
+            .as_ref()
+            .filter(|connection| connection.alive.load(Ordering::Acquire))
+            .map(|connection| lock(&connection.child).id())
+    }
+}
+
+impl Provider for ExternalPlugin {
+    fn info(&self) -> CommandInfo {
+        let manifest = &self.inner.manifest;
+        CommandInfo {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            description: manifest.description.clone(),
+            aliases: manifest.aliases.clone(),
+            argument_mode: manifest.argument_mode,
+            icon: Some(Icon::Glyph(
+                manifest
+                    .icon
+                    .clone()
+                    .unwrap_or_else(|| manifest.name.chars().take(1).collect()),
+            )),
+        }
+    }
+
+    fn query(&self, text: &str, cx: &QueryContext) {
+        let connection = match Inner::connection(&self.inner, Some(cx)) {
+            Ok(connection) => connection,
+            Err(message) => {
+                cx.send(None, Status::Error(message));
+                return;
+            }
+        };
+        let previous = lock(&connection.active).replace(cx.clone());
+        if let Some(previous) = previous.filter(|previous| previous.query_id() != cx.query_id()) {
+            connection.notify(
+                method::CANCEL,
+                CancelParams {
+                    query_id: previous.query_id(),
+                },
+            );
+        }
+        connection.notify(
+            method::QUERY,
+            QueryParams {
+                query_id: cx.query_id(),
+                text: text.to_owned(),
+            },
+        );
+    }
+
+    fn invoke(&self, item_id: &str, action_id: &str) -> ActionOutcome {
+        let result = Inner::connection(&self.inner, None).and_then(|connection| {
+            connection
+                .request(
+                    method::INVOKE,
+                    InvokeParams {
+                        item_id: item_id.to_owned(),
+                        action_id: action_id.to_owned(),
+                    },
+                    INVOKE_TIMEOUT,
+                )
+                .and_then(params::<InvokeResult>)
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(InvokeResult {
+                outcome: InvokeOutcome::Close,
+            }) => ActionOutcome::CloseWindow,
+            Ok(InvokeResult {
+                outcome: InvokeOutcome::KeepOpen,
+            }) => ActionOutcome::KeepOpen,
+            Ok(InvokeResult {
+                outcome: InvokeOutcome::Refresh,
+            }) => ActionOutcome::Refresh,
+            Err(error) => {
+                warn!(plugin = %self.inner.manifest.id, %error, "plugin action failed");
+                ActionOutcome::KeepOpen
+            }
+        }
+    }
+}
+
+impl Inner {
+    /// Returns the running connection, starting the process if needed. Waits
+    /// out a restart backoff unless `cx` is cancelled meanwhile.
+    fn connection(this: &Arc<Self>, cx: Option<&QueryContext>) -> Result<Arc<Connection>, String> {
+        let wait = {
+            let mut state = lock(&this.state);
+            if let Some(connection) = state
+                .connection
+                .as_ref()
+                .filter(|connection| connection.alive.load(Ordering::Acquire))
+            {
+                return Ok(Arc::clone(connection));
+            }
+            let now = Instant::now();
+            if let Some(until) = state.open_until {
+                if now < until {
+                    return Err(format!(
+                        "{} is disabled for {} s after repeated crashes",
+                        this.manifest.name,
+                        (until - now).as_secs() + 1
+                    ));
+                }
+                state.open_until = None;
+            }
+            state.next_start.map(|at| at.saturating_duration_since(now))
+        };
+        if let Some(mut wait) = wait.filter(|wait| !wait.is_zero()) {
+            // Sleep in slices so a newer query does not wait behind this one.
+            while !wait.is_zero() {
+                if cx.is_some_and(QueryContext::is_cancelled) {
+                    return Err("cancelled".to_owned());
+                }
+                let slice = wait.min(Duration::from_millis(100));
+                thread::sleep(slice);
+                wait -= slice;
+            }
+        }
+
+        let mut state = lock(&this.state);
+        if let Some(connection) = state
+            .connection
+            .as_ref()
+            .filter(|connection| connection.alive.load(Ordering::Acquire))
+        {
+            return Ok(Arc::clone(connection));
+        }
+        match Self::start(this) {
+            Ok(connection) => {
+                state.connection = Some(Arc::clone(&connection));
+                state.next_start = None;
+                Ok(connection)
+            }
+            Err(error) => {
+                Self::record_crash(&this.manifest.id, &mut state);
+                Err(format!("{} failed to start: {error}", this.manifest.name))
+            }
+        }
+    }
+
+    fn start(this: &Arc<Self>) -> Result<Arc<Connection>, String> {
+        let mut child = Command::new(&this.executable)
+            .current_dir(&this.dir)
+            .env("ASKOALA_PLUGIN_ID", &this.manifest.id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            return Err("missing stdio pipes".to_owned());
+        };
+        let id = this.manifest.id.clone();
+        info!(plugin = %id, pid = child.id(), "plugin started");
+
+        let log_id = id.clone();
+        thread::Builder::new()
+            .name(format!("plugin-{id}-stderr"))
+            .spawn(move || {
+                for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                    let line = String::from_utf8_lossy(&line[..line.len().min(MAX_LOG_LINE)]);
+                    info!(target: "askoala::plugin", plugin = %log_id, "{line}");
+                }
+            })
+            .map_err(|error| error.to_string())?;
+
+        let connection = Arc::new(Connection {
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            pending: Mutex::default(),
+            next_id: AtomicU64::new(1),
+            active: Mutex::default(),
+            alive: AtomicBool::new(true),
+        });
+        let reader_connection = Arc::clone(&connection);
+        let reader_inner = Arc::clone(this);
+        thread::Builder::new()
+            .name(format!("plugin-{id}-reader"))
+            .spawn(move || reader_inner.read_loop(&reader_connection, stdout))
+            .map_err(|error| error.to_string())?;
+
+        let granted: Vec<String> = this.manifest.capabilities.clone();
+        let result = connection
+            .request(
+                method::INITIALIZE,
+                InitializeParams {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_version: this.config.host_version.clone(),
+                    command_id: id,
+                    capabilities: granted,
+                },
+                INITIALIZE_TIMEOUT,
+            )
+            .and_then(params::<InitializeResult>);
+        match result {
+            Ok(init) if init.protocol_version == PROTOCOL_VERSION => Ok(connection),
+            Ok(init) => {
+                connection.terminate();
+                Err(format!(
+                    "plugin speaks protocol {}, host speaks {PROTOCOL_VERSION}",
+                    init.protocol_version
+                ))
+            }
+            Err(error) => {
+                connection.terminate();
+                Err(error.message)
+            }
+        }
+    }
+
+    fn read_loop(&self, connection: &Arc<Connection>, stdout: std::process::ChildStdout) {
+        let mut reader = BufReader::new(stdout);
+        let reason = loop {
+            let body = match read_frame(&mut reader) {
+                Ok(body) => body,
+                Err(FrameError::Closed) => break "exited".to_owned(),
+                Err(error) => break format!("protocol error: {error}"),
+            };
+            match Message::decode(&body) {
+                Ok(message) => self.handle(connection, message),
+                Err(error) => break format!("sent invalid JSON-RPC: {error}"),
+            }
+        };
+        self.disconnect(connection, &reason);
+    }
+
+    fn handle(&self, connection: &Arc<Connection>, message: Incoming) {
+        match message {
+            Incoming::Notification {
+                method,
+                params: value,
+            } if method == method::RENDER => {
+                let Ok(render) = params::<RenderParams>(value) else {
+                    warn!(plugin = %self.manifest.id, "ignoring malformed render");
+                    return;
+                };
+                let active = lock(&connection.active).clone();
+                // Renders for anything but the current query are stale.
+                let Some(cx) = active.filter(|cx| cx.query_id() == render.query_id) else {
+                    return;
+                };
+                match render.view.as_ref().map(check_view).transpose() {
+                    Ok(_) => cx.send(render.view, render.status),
+                    Err(limit) => cx.send(
+                        None,
+                        Status::Error(format!(
+                            "{} sent an oversized view: {limit}",
+                            self.manifest.name
+                        )),
+                    ),
+                };
+            }
+            Incoming::Notification { .. } => {}
+            Incoming::Request {
+                id,
+                method,
+                params: value,
+            } => {
+                let result = if method == method::HOST_CALL {
+                    params::<HostCallParams>(value).and_then(|call| self.host_call(&call))
+                } else {
+                    Err(RpcError::new(
+                        error_code::METHOD_NOT_FOUND,
+                        format!("host has no method {method}"),
+                    ))
+                };
+                connection.send(&Message::response(id, result));
+            }
+            Incoming::Response { id, result } => {
+                if let Some(sender) = lock(&connection.pending).remove(&id) {
+                    let _ = sender.send(result);
+                }
+            }
+        }
+    }
+
+    /// Capability broker: only capabilities declared in the manifest pass.
+    fn host_call(&self, call: &HostCallParams) -> Result<Value, RpcError> {
+        if !self.manifest.capabilities.contains(&call.capability) {
+            warn!(plugin = %self.manifest.id, capability = %call.capability, "denied host call");
+            return Err(RpcError::new(
+                error_code::CAPABILITY_DENIED,
+                format!("capability {} is not granted", call.capability),
+            ));
+        }
+        match call.capability.as_str() {
+            capability::STORAGE => self.storage.call(&call.method, &call.params),
+            other => Err(RpcError::new(
+                error_code::METHOD_NOT_FOUND,
+                format!("capability {other} is not implemented"),
+            )),
+        }
+    }
+
+    fn disconnect(&self, connection: &Arc<Connection>, reason: &str) {
+        let was_alive = connection.alive.swap(false, Ordering::AcqRel);
+        connection.terminate();
+        for (_, sender) in lock(&connection.pending).drain() {
+            let _ = sender.send(Err(RpcError::new(
+                error_code::UNAVAILABLE,
+                format!("plugin {reason}"),
+            )));
+        }
+        if let Some(cx) = lock(&connection.active).take() {
+            cx.send(
+                None,
+                Status::Error(format!("{} {reason}", self.manifest.name)),
+            );
+        }
+        if !was_alive {
+            return;
+        }
+        warn!(plugin = %self.manifest.id, reason, "plugin stopped");
+        let mut state = lock(&self.state);
+        if state
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, connection))
+        {
+            state.connection = None;
+            Self::record_crash(&self.manifest.id, &mut state);
+        }
+    }
+
+    fn record_crash(id: &str, state: &mut State) {
+        let now = Instant::now();
+        state
+            .crashes
+            .retain(|at| now.duration_since(*at) < CRASH_WINDOW);
+        state.crashes.push(now);
+        if state.crashes.len() >= CRASH_LIMIT {
+            warn!(
+                plugin = id,
+                "plugin crashed {CRASH_LIMIT} times in a minute; disabling it"
+            );
+            state.crashes.clear();
+            state.open_until = Some(now + CRASH_WINDOW);
+            state.next_start = None;
+            return;
+        }
+        let exponent = u32::try_from(state.crashes.len() - 1).unwrap_or(u32::MAX);
+        let backoff = Duration::from_secs(1)
+            .checked_mul(2_u32.saturating_pow(exponent))
+            .unwrap_or(MAX_BACKOFF)
+            .min(MAX_BACKOFF);
+        state.next_start = Some(now + backoff);
+    }
+}
+
+impl Connection {
+    fn send(&self, message: &Message) -> bool {
+        let written = write_frame(&mut *lock(&self.stdin), &message.encode());
+        if written.is_err() {
+            self.alive.store(false, Ordering::Release);
+        }
+        written.is_ok()
+    }
+
+    fn notify(&self, method: &str, params: impl serde::Serialize) {
+        self.send(&Message::notification(method, params));
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        params: impl serde::Serialize,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel();
+        lock(&self.pending).insert(id, sender);
+        if !self.send(&Message::request(id, method, params)) {
+            lock(&self.pending).remove(&id);
+            return Err(RpcError::new(
+                error_code::UNAVAILABLE,
+                "plugin is not running",
+            ));
+        }
+        match receiver.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                lock(&self.pending).remove(&id);
+                Err(RpcError::new(
+                    error_code::UNAVAILABLE,
+                    format!(
+                        "plugin did not answer {method} within {} s",
+                        timeout.as_secs()
+                    ),
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(RpcError::new(error_code::UNAVAILABLE, "plugin went away"))
+            }
+        }
+    }
+
+    fn terminate(&self) {
+        self.alive.store(false, Ordering::Release);
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Plugin state stays usable after a panic elsewhere; poisoning is ignored.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

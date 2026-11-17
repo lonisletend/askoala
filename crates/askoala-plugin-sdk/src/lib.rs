@@ -1,0 +1,358 @@
+//! Write Askoala plugins in Rust.
+//!
+//! Implement [`Plugin`] and call [`run`] from `main`. The SDK speaks protocol
+//! v1 on stdin/stdout (`docs/design.md` section 6.3); write logs to stderr,
+//! never to stdout.
+//!
+//! ```no_run
+//! use askoala_plugin_sdk::{Plugin, Query, view::{ListItem, ListView, Status, View}};
+//!
+//! struct Hello;
+//!
+//! impl Plugin for Hello {
+//!     fn query(&self, text: &str, query: &Query) {
+//!         let item = ListItem { id: "1".into(), title: format!("Hello {text}"), ..ListItem::default() };
+//!         query.render(Some(View::List(ListView { items: vec![item], ..ListView::default() })), Status::Ready);
+//!     }
+//! }
+//!
+//! fn main() -> std::process::ExitCode {
+//!     askoala_plugin_sdk::run(Hello)
+//! }
+//! ```
+
+use std::{
+    collections::HashMap,
+    io::{self, BufReader},
+    process::ExitCode,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::Duration,
+};
+
+use askoala_protocol::{
+    framing::{FrameError, read_frame, write_frame},
+    manifest::capability,
+    message::{
+        CancelParams, HostCallParams, Incoming, InitializeParams, InitializeResult, InvokeParams,
+        InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, method, params,
+    },
+    view::{Status, View},
+};
+pub use askoala_protocol::{
+    message::{InvokeOutcome, RpcError, error_code},
+    view,
+};
+use serde_json::{Value, json};
+
+/// How long a host call may take before the SDK gives up.
+const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Plugin behaviour. Both methods run on worker threads and may block.
+pub trait Plugin: Send + Sync + 'static {
+    /// Produces results for `text`. Call [`Query::render`] one or more times;
+    /// the last call should carry a non-loading status.
+    fn query(&self, text: &str, query: &Query);
+
+    /// Runs an action of kind `provider` from a rendered item.
+    fn invoke(&self, _item_id: &str, _action_id: &str, _host: &Host) -> InvokeOutcome {
+        InvokeOutcome::Close
+    }
+}
+
+/// Serialized writer shared by all threads.
+#[derive(Clone)]
+struct Output(Arc<Mutex<io::Stdout>>);
+
+impl Output {
+    fn send(&self, message: &Message) {
+        let Ok(mut stdout) = self.0.lock() else {
+            return;
+        };
+        if let Err(error) = write_frame(&mut *stdout, &message.encode()) {
+            eprintln!("askoala-plugin-sdk: failed to write to the host: {error}");
+        }
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, RpcError>>>>>;
+
+/// Access to host capabilities granted in the manifest.
+#[derive(Clone)]
+pub struct Host {
+    output: Output,
+    pending: Pending,
+    next_id: Arc<AtomicU64>,
+    capabilities: Arc<Vec<String>>,
+}
+
+impl Host {
+    /// Capabilities the host granted at startup.
+    #[must_use]
+    pub fn capabilities(&self) -> &[String] {
+        &self.capabilities
+    }
+
+    /// Calls a host capability and waits for the answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host's error, e.g. `CAPABILITY_DENIED`, or `UNAVAILABLE`
+    /// after a timeout.
+    pub fn call(&self, capability: &str, method: &str, params: Value) -> Result<Value, RpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel();
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(id, sender);
+        }
+        self.output.send(&Message::request(
+            id,
+            method::HOST_CALL,
+            HostCallParams {
+                capability: capability.to_owned(),
+                method: method.to_owned(),
+                params,
+            },
+        ));
+        let result = receiver.recv_timeout(HOST_CALL_TIMEOUT);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&id);
+        }
+        match result {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Err(RpcError::new(
+                error_code::UNAVAILABLE,
+                format!("host did not answer {capability}.{method}"),
+            )),
+        }
+    }
+
+    /// Reads a value from the plugin's private storage.
+    ///
+    /// # Errors
+    ///
+    /// See [`Host::call`]; requires the `storage` capability.
+    pub fn storage_get(&self, key: &str) -> Result<Option<Value>, RpcError> {
+        let value = self.call(capability::STORAGE, "get", json!({ "key": key }))?;
+        Ok((!value.is_null()).then_some(value))
+    }
+
+    /// Stores a JSON value under `key`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Host::call`]; fails with `LIMIT_EXCEEDED` past the quota.
+    pub fn storage_set(&self, key: &str, value: &Value) -> Result<(), RpcError> {
+        self.call(
+            capability::STORAGE,
+            "set",
+            json!({ "key": key, "value": value }),
+        )
+        .map(drop)
+    }
+
+    /// # Errors
+    ///
+    /// See [`Host::call`].
+    pub fn storage_delete(&self, key: &str) -> Result<(), RpcError> {
+        self.call(capability::STORAGE, "delete", json!({ "key": key }))
+            .map(drop)
+    }
+}
+
+/// One query from the host.
+pub struct Query {
+    id: u64,
+    latest: Arc<AtomicU64>,
+    output: Output,
+    host: Host,
+}
+
+impl Query {
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// True once the host started a newer query or cancelled this one;
+    /// long-running plugins should poll it and return early.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.latest.load(Ordering::Acquire) != self.id
+    }
+
+    /// Sends results unless the query was cancelled. Returns whether it was sent.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "plugins usually ignore the result"
+    )]
+    pub fn render(&self, view: Option<View>, status: Status) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        self.output.send(&Message::notification(
+            method::RENDER,
+            RenderParams {
+                query_id: self.id,
+                view,
+                status,
+            },
+        ));
+        true
+    }
+
+    #[must_use]
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+}
+
+/// Runs the plugin until the host closes stdin or sends `shutdown`.
+pub fn run(plugin: impl Plugin) -> ExitCode {
+    let output = Output(Arc::new(Mutex::new(io::stdout())));
+    let mut dispatcher = Dispatcher {
+        plugin: Arc::new(plugin),
+        host: Host {
+            output: output.clone(),
+            pending: Arc::default(),
+            // Host calls use ids from 1; the host's requests have their own space.
+            next_id: Arc::new(AtomicU64::new(1)),
+            capabilities: Arc::default(),
+        },
+        output,
+        latest: Arc::new(AtomicU64::new(0)),
+    };
+    let mut stdin = BufReader::new(io::stdin().lock());
+    loop {
+        let body = match read_frame(&mut stdin) {
+            Ok(body) => body,
+            Err(FrameError::Closed) => return ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("askoala-plugin-sdk: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let keep_running = match Message::decode(&body) {
+            Ok(Incoming::Request { id, method, params }) => dispatcher.request(id, &method, params),
+            Ok(Incoming::Notification { method, params }) => {
+                dispatcher.notification(&method, params);
+                true
+            }
+            Ok(Incoming::Response { id, result }) => {
+                dispatcher.response(id, result);
+                true
+            }
+            Err(error) => {
+                eprintln!("askoala-plugin-sdk: ignoring invalid message: {error}");
+                true
+            }
+        };
+        if !keep_running {
+            return ExitCode::SUCCESS;
+        }
+    }
+}
+
+struct Dispatcher<P> {
+    plugin: Arc<P>,
+    host: Host,
+    output: Output,
+    /// Id of the current query; 0 when cancelled.
+    latest: Arc<AtomicU64>,
+}
+
+impl<P: Plugin> Dispatcher<P> {
+    /// Returns false after `shutdown`.
+    fn request(&mut self, id: u64, name: &str, value: Value) -> bool {
+        let result = match name {
+            method::INITIALIZE => self.initialize(value),
+            method::INVOKE => {
+                let plugin = Arc::clone(&self.plugin);
+                let host = self.host.clone();
+                let output = self.output.clone();
+                thread::spawn(move || {
+                    let result = params::<InvokeParams>(value).map(|invoke| {
+                        let outcome = plugin.invoke(&invoke.item_id, &invoke.action_id, &host);
+                        json!(InvokeResult { outcome })
+                    });
+                    output.send(&Message::response(id, result));
+                });
+                return true;
+            }
+            method::SHUTDOWN => {
+                self.output.send(&Message::response(id, Ok(Value::Null)));
+                return false;
+            }
+            other => Err(RpcError::new(
+                error_code::METHOD_NOT_FOUND,
+                format!("unknown method {other}"),
+            )),
+        };
+        self.output.send(&Message::response(id, result));
+        true
+    }
+
+    fn initialize(&mut self, value: Value) -> Result<Value, RpcError> {
+        let init = params::<InitializeParams>(value)?;
+        if init.protocol_version != PROTOCOL_VERSION {
+            return Err(RpcError::new(
+                error_code::INVALID_PARAMS,
+                format!(
+                    "plugin speaks protocol {PROTOCOL_VERSION}, host offered {}",
+                    init.protocol_version
+                ),
+            ));
+        }
+        self.host.capabilities = Arc::new(init.capabilities);
+        Ok(json!(InitializeResult {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_version: String::new(),
+        }))
+    }
+
+    fn notification(&self, name: &str, value: Value) {
+        match name {
+            method::QUERY => match params::<QueryParams>(value) {
+                Ok(query) => {
+                    self.latest.store(query.query_id, Ordering::Release);
+                    let plugin = Arc::clone(&self.plugin);
+                    let cx = Query {
+                        id: query.query_id,
+                        latest: Arc::clone(&self.latest),
+                        output: self.output.clone(),
+                        host: self.host.clone(),
+                    };
+                    thread::spawn(move || plugin.query(&query.text, &cx));
+                }
+                Err(error) => eprintln!("askoala-plugin-sdk: bad query: {error}"),
+            },
+            method::CANCEL => {
+                if let Ok(cancel) = params::<CancelParams>(value) {
+                    let _ = self.latest.compare_exchange(
+                        cancel.query_id,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn response(&self, id: u64, result: Result<Value, RpcError>) {
+        let sender = self
+            .host
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(&id));
+        if let Some(sender) = sender {
+            let _ = sender.send(result);
+        }
+    }
+}

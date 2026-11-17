@@ -1,0 +1,190 @@
+//! Protocol test double for the runtime tests. The first argument picks a
+//! behaviour; several misbehave on purpose, so this speaks the protocol by
+//! hand instead of using the SDK.
+
+use std::{
+    io::{self, BufReader, Write},
+    process::ExitCode,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use askoala_protocol::{
+    framing::{read_frame, write_frame},
+    message::{
+        HostCallParams, Incoming, InitializeResult, InvokeOutcome, InvokeResult, Message,
+        PROTOCOL_VERSION, QueryParams, RenderParams, method, params,
+    },
+    view::{ListItem, ListView, Status, View},
+};
+use serde_json::{Value, json};
+
+type Out = Arc<Mutex<io::Stdout>>;
+
+fn send(out: &Out, message: &Message) {
+    let mut stdout = out.lock().unwrap();
+    let _ = write_frame(&mut *stdout, &message.encode());
+}
+
+fn render(out: &Out, query_id: u64, titles: &[String]) {
+    let items = titles
+        .iter()
+        .map(|title| ListItem {
+            id: title.clone(),
+            title: title.clone(),
+            ..ListItem::default()
+        })
+        .collect();
+    send(
+        out,
+        &Message::notification(
+            method::RENDER,
+            RenderParams {
+                query_id,
+                view: Some(View::List(ListView {
+                    items,
+                    ..ListView::default()
+                })),
+                status: Status::Ready,
+            },
+        ),
+    );
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat switch of test behaviours reads best"
+)]
+fn main() -> ExitCode {
+    let mode = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "normal".to_owned());
+    let out: Out = Arc::new(Mutex::new(io::stdout()));
+    let mut stdin = BufReader::new(io::stdin().lock());
+    let mut next_call = 1000_u64;
+    eprintln!("mock plugin started in {mode} mode");
+
+    loop {
+        let Ok(body) = read_frame(&mut stdin) else {
+            return ExitCode::SUCCESS;
+        };
+        let Ok(message) = Message::decode(&body) else {
+            continue;
+        };
+        match message {
+            Incoming::Request { id, method, .. } if method == method::INITIALIZE => {
+                match mode.as_str() {
+                    "slow_init" => thread::sleep(Duration::from_secs(30)),
+                    "crash_on_start" => return ExitCode::from(7),
+                    _ => {
+                        let version = if mode == "bad_protocol" {
+                            99
+                        } else {
+                            PROTOCOL_VERSION
+                        };
+                        send(
+                            &out,
+                            &Message::response(
+                                id,
+                                Ok(json!(InitializeResult {
+                                    protocol_version: version,
+                                    plugin_version: "mock".to_owned(),
+                                })),
+                            ),
+                        );
+                    }
+                }
+            }
+            Incoming::Request { id, method, .. } if method == method::INVOKE => {
+                if mode == "slow_invoke" {
+                    thread::sleep(Duration::from_secs(30));
+                }
+                send(
+                    &out,
+                    &Message::response(
+                        id,
+                        Ok(json!(InvokeResult {
+                            outcome: InvokeOutcome::Refresh
+                        })),
+                    ),
+                );
+            }
+            Incoming::Request { id, .. } => send(&out, &Message::response(id, Ok(Value::Null))),
+            Incoming::Notification {
+                method,
+                params: value,
+            } if method == method::QUERY => {
+                let query: QueryParams = params(value).unwrap();
+                match mode.as_str() {
+                    "crash_on_query" => return ExitCode::from(3),
+                    "invalid_json" => {
+                        let mut stdout = out.lock().unwrap();
+                        let _ = write_frame(&mut *stdout, b"this is not json");
+                    }
+                    "oversized_frame" => {
+                        let mut stdout = out.lock().unwrap();
+                        let _ = write!(stdout, "Content-Length: {}\r\n\r\n", 64 * 1024 * 1024);
+                        let _ = stdout.flush();
+                    }
+                    "too_many_items" => {
+                        let titles: Vec<String> = (0..20_001).map(|n| n.to_string()).collect();
+                        render(&out, query.query_id, &titles);
+                    }
+                    "delay_odd" => {
+                        // Odd queries answer late, after the next query's answer.
+                        let out = Arc::clone(&out);
+                        thread::spawn(move || {
+                            if query.query_id % 2 == 1 {
+                                thread::sleep(Duration::from_millis(300));
+                            }
+                            render(
+                                &out,
+                                query.query_id,
+                                &[format!("answer {}", query.query_id)],
+                            );
+                        });
+                    }
+                    "host_calls" => {
+                        let calls = [
+                            ("storage", "set", json!({"key": "k", "value": query.text})),
+                            ("storage", "get", json!({"key": "k"})),
+                            ("clipboard.read", "get", json!({})),
+                        ];
+                        for (capability, call_method, call_params) in calls {
+                            next_call += 1;
+                            send(
+                                &out,
+                                &Message::request(
+                                    next_call,
+                                    method::HOST_CALL,
+                                    HostCallParams {
+                                        capability: capability.to_owned(),
+                                        method: call_method.to_owned(),
+                                        params: call_params,
+                                    },
+                                ),
+                            );
+                        }
+                        // Answers come back in order; summarize them in one render.
+                        let mut titles = Vec::new();
+                        while titles.len() < 3 {
+                            let Ok(body) = read_frame(&mut stdin) else {
+                                return ExitCode::FAILURE;
+                            };
+                            if let Ok(Incoming::Response { result, .. }) = Message::decode(&body) {
+                                titles.push(match result {
+                                    Ok(value) => format!("ok {value}"),
+                                    Err(error) => format!("error {}", error.code),
+                                });
+                            }
+                        }
+                        render(&out, query.query_id, &titles);
+                    }
+                    _ => render(&out, query.query_id, &[format!("echo {}", query.text)]),
+                }
+            }
+            Incoming::Notification { .. } | Incoming::Response { .. } => {}
+        }
+    }
+}

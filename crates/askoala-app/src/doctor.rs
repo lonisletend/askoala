@@ -96,6 +96,7 @@ pub(crate) fn run() -> Result<()> {
         "window.hide_on_focus_loss={}",
         config.window.hide_on_focus_loss
     );
+    print_plugins(&paths);
     print_path("config", &paths.config_dir);
     print_path("state", &paths.state_dir);
     print_path("cache", &paths.cache_dir);
@@ -128,6 +129,25 @@ fn daemon_owner() -> (String, String) {
     });
     let supervisor = if supervised { GNOME_SUPERVISOR } else { "none" };
     (pid.to_string(), supervisor.to_owned())
+}
+
+fn print_plugins(paths: &AppPaths) {
+    let discovery = askoala_plugin_runtime::discover(
+        &askoala_plugin_runtime::search_roots(&paths.data_dir),
+        &askoala_fake_providers::reserved_ids(),
+    );
+    println!("plugins.count={}", discovery.plugins.len());
+    for plugin in &discovery.plugins {
+        println!(
+            "plugins.{}={} {}",
+            plugin.manifest.id,
+            plugin.manifest.version,
+            plugin.dir.display()
+        );
+    }
+    for (dir, problem) in &discovery.problems {
+        println!("plugins.problem={}: {}", dir.display(), one_line(problem));
+    }
 }
 
 fn print_path(name: &str, path: &Path) {

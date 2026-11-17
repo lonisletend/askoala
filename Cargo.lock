@@ -223,6 +223,7 @@ dependencies = [
  "askoala-core",
  "askoala-fake-providers",
  "askoala-platform-linux",
+ "askoala-plugin-runtime",
  "askoala-ui",
  "clap",
  "futures",
@@ -238,6 +239,7 @@ dependencies = [
 name = "askoala-core"
 version = "0.1.0"
 dependencies = [
+ "askoala-protocol",
  "rusqlite",
  "serde",
  "tempfile",
@@ -262,6 +264,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "askoala-hello"
+version = "0.1.0"
+dependencies = [
+ "askoala-plugin-sdk",
+ "serde_json",
+]
+
+[[package]]
 name = "askoala-platform-linux"
 version = "0.1.0"
 dependencies = [
@@ -269,6 +279,36 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "zbus",
+]
+
+[[package]]
+name = "askoala-plugin-runtime"
+version = "0.1.0"
+dependencies = [
+ "askoala-core",
+ "askoala-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "askoala-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "askoala-protocol",
+ "serde_json",
+]
+
+[[package]]
+name = "askoala-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "toml 1.1.4+spec-1.1.0",
 ]
 
 [[package]]

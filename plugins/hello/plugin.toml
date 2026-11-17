@@ -1,0 +1,11 @@
+manifest_version = 1
+id = "hello"
+name = "Hello Plugin"
+description = "Example external plugin: list, detail, streaming, storage"
+version = "0.1.0"
+protocol = 1
+entrypoint = "bin/askoala-hello"
+argument_mode = "optional"
+aliases = ["hi"]
+icon = "H"
+capabilities = ["storage"]

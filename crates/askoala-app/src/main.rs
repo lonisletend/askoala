@@ -14,6 +14,7 @@ use askoala_platform_linux::{
     GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, SUPERVISOR_ENV,
     WINDOW_STYLE_CAPABILITY, watch_extension,
 };
+use askoala_plugin_runtime::RuntimeConfig;
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
 use futures::StreamExt;
@@ -83,6 +84,8 @@ fn run_daemon() -> Result<ExitCode> {
         supervised: std::env::var(SUPERVISOR_ENV).is_ok_and(|value| value == GNOME_SUPERVISOR),
     };
 
+    let providers = Arc::new(load_providers(&paths));
+
     let (broker, mut events) = CommandBroker::new();
     dbus::start_server(options.supervised, broker.clone())?;
     let watcher = broker.clone();
@@ -91,7 +94,7 @@ fn run_daemon() -> Result<ExitCode> {
 
     Application::new().run(move |cx: &mut App| {
         askoala_ui::init(cx);
-        let daemon = Rc::new(RefCell::new(Daemon::new(options)));
+        let daemon = Rc::new(RefCell::new(Daemon::new(options, providers)));
         Daemon::attach_extension(&daemon, cx);
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
@@ -124,7 +127,7 @@ struct Daemon {
     blurred: bool,
     /// Requests are deferred while the supervised daemon takes over.
     handing_off: bool,
-    /// P2 fake providers; replaced by real plugins from P3/P4.
+    /// Fake built-ins (until P4) plus discovered external plugins.
     providers: Arc<ProviderSet>,
 }
 
@@ -136,17 +139,14 @@ struct OpenWindow {
 type SharedDaemon = Rc<RefCell<Daemon>>;
 
 impl Daemon {
-    fn new(options: DaemonOptions) -> Self {
+    fn new(options: DaemonOptions, providers: Arc<ProviderSet>) -> Self {
         Self {
             options,
             window: None,
             query: SharedString::default(),
             blurred: false,
             handing_off: false,
-            providers: Arc::new(ProviderSet::new(
-                askoala_fake_providers::ROOT_COMMAND,
-                askoala_fake_providers::providers(),
-            )),
+            providers,
         }
     }
 
@@ -286,6 +286,26 @@ impl Daemon {
             Err(error) => warn!(error = ?error, "failed to request a supervised daemon"),
         }
     }
+}
+
+/// Built-in providers plus external plugins found on the search path.
+fn load_providers(paths: &AppPaths) -> ProviderSet {
+    let config = RuntimeConfig {
+        host_version: env!("CARGO_PKG_VERSION").to_owned(),
+        data_dir: paths.data_dir.clone(),
+    };
+    let (plugins, discovery) =
+        askoala_plugin_runtime::load_plugins(&config, &askoala_fake_providers::reserved_ids());
+    for (dir, problem) in &discovery.problems {
+        warn!(dir = %dir.display(), problem, "skipping plugin");
+    }
+    for plugin in &discovery.plugins {
+        info!(id = %plugin.manifest.id, dir = %plugin.dir.display(), "found plugin");
+    }
+    ProviderSet::new(
+        askoala_fake_providers::ROOT_COMMAND,
+        askoala_fake_providers::providers(plugins),
+    )
 }
 
 /// Tells the extension how to style new windows; returns whether blur is on.

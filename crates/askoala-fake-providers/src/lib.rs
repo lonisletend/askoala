@@ -19,17 +19,31 @@ use tracing::info;
 
 pub const ROOT_COMMAND: &str = "launch";
 
-/// All fake providers; `launch` lists the other commands.
-#[must_use]
-pub fn providers() -> Vec<Arc<dyn Provider>> {
-    let others: Vec<Arc<dyn Provider>> = vec![
+fn builtins() -> Vec<Arc<dyn Provider>> {
+    vec![
         Arc::new(Numbers),
         Arc::new(Lorem),
         Arc::new(About),
         Arc::new(Stream),
         Arc::new(Flaky::default()),
         Arc::new(Echo),
-    ];
+    ]
+}
+
+/// Command ids external plugins must not take.
+#[must_use]
+pub fn reserved_ids() -> Vec<String> {
+    std::iter::once(ROOT_COMMAND.to_owned())
+        .chain(builtins().iter().map(|provider| provider.info().id))
+        .collect()
+}
+
+/// All fake providers plus `extra` (external plugins); `launch` lists every
+/// other command.
+#[must_use]
+pub fn providers(extra: Vec<Arc<dyn Provider>>) -> Vec<Arc<dyn Provider>> {
+    let mut others = builtins();
+    others.extend(extra);
     let commands = others.iter().map(|provider| provider.info()).collect();
     let mut all: Vec<Arc<dyn Provider>> = vec![Arc::new(Launch { commands })];
     all.extend(others);
@@ -370,7 +384,7 @@ mod tests {
     use super::providers;
 
     fn run(id: &str, query: &str) -> Vec<ViewUpdate> {
-        let provider = providers()
+        let provider = providers(Vec::new())
             .into_iter()
             .find(|provider| provider.info().id == id)
             .unwrap();
@@ -397,7 +411,7 @@ mod tests {
         let updates = run("launch", "");
         assert_eq!(
             item_count(&updates[0]),
-            super::APPS.len() + providers().len() - 1
+            super::APPS.len() + providers(Vec::new()).len() - 1
         );
         assert_eq!(item_count(&run("launch", "fire")[0]), 1);
     }
@@ -423,7 +437,7 @@ mod tests {
 
     #[test]
     fn stream_stops_when_cancelled() {
-        let provider = providers()
+        let provider = providers(Vec::new())
             .into_iter()
             .find(|provider| provider.info().id == "stream")
             .unwrap();
@@ -445,7 +459,7 @@ mod tests {
 
     #[test]
     fn flaky_alternates_error_and_success() {
-        let provider = providers()
+        let provider = providers(Vec::new())
             .into_iter()
             .find(|provider| provider.info().id == "flaky")
             .unwrap();
