@@ -134,7 +134,7 @@ fn daemon_owner() -> (String, String) {
 fn print_plugins(paths: &AppPaths) {
     let discovery = askoala_plugin_runtime::discover(
         &askoala_plugin_runtime::search_roots(&paths.data_dir),
-        &askoala_fake_providers::reserved_ids(),
+        &[askoala_launch::COMMAND_ID.to_owned()],
     );
     println!("plugins.count={}", discovery.plugins.len());
     for plugin in &discovery.plugins {

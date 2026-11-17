@@ -12,7 +12,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const BUS_NAME = 'com.lonestack.askoala.Platform.Gnome';
 const OBJECT_PATH = '/com/lonestack/askoala/Platform/Gnome';
 const PROTOCOL_VERSION = 2;
-const CAPABILITIES = ['launcher-supervisor-v1', 'window-style-v1'];
+const CAPABILITIES = ['launcher-supervisor-v1', 'window-style-v1', 'app-launch-v1'];
 
 const BLUR_EFFECT_NAME = 'askoala-background-blur';
 // Validated in P0 against GNOME 48 (docs/p0-spike-report.md section 6).
@@ -43,6 +43,11 @@ const INTERFACE_XML = `
       <arg name="running" type="b" direction="out"/>
       <arg name="pid" type="s" direction="out"/>
       <arg name="window" type="s" direction="out"/>
+    </method>
+    <method name="LaunchApp">
+      <arg name="desktop_id" type="s" direction="in"/>
+      <arg name="new_window" type="b" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
     </method>
     <method name="ConfigureWindows">
       <arg name="app_id" type="s" direction="in"/>
@@ -132,6 +137,30 @@ export default class AskoalaExtension extends Extension {
             this._subprocess?.get_identifier() ?? '',
             window,
         ];
+    }
+
+    // Same policy as clicking the app in the Dash: focus a running app,
+    // otherwise launch it; new_window asks the app for another window.
+    // The Shell launches with its own timestamp, so the app gets focus
+    // instead of a "is ready" notification. Returns "activated",
+    // "launched", "new-window" or "not-found".
+    LaunchApp(desktopId, newWindow) {
+        const app = Shell.AppSystem.get_default().lookup_app(desktopId);
+        if (!app)
+            return 'not-found';
+        if (newWindow && app.can_open_new_window()) {
+            app.open_new_window(-1);
+            return 'new-window';
+        }
+        const running = app.get_state() === Shell.AppState.RUNNING;
+        // A D-Bus call carries no input event, so app.activate() would use a
+        // stale or zero timestamp; Mutter's focus-stealing prevention then
+        // marks the window "demands attention" (the "is ready" notification)
+        // instead of raising it. A fresh server timestamp is newer than the
+        // last user input on the launcher window, so the activation wins.
+        const time = global.display.get_current_time_roundtrip();
+        app.activate_full(-1, time);
+        return running ? 'activated' : 'launched';
     }
 
     ConfigureWindows(appId, blur) {

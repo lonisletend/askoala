@@ -1,6 +1,6 @@
-//! In-memory providers for P2. They exercise every UI state the real
-//! plugins will produce: filtering, a 10k-item list, long text, a detail
-//! view, streaming, errors and required arguments. P4 replaces `launch`.
+//! Demo commands that exercise every UI state: a 10k-item list, long text
+//! with a detail pane, a standalone detail view, streaming, errors and
+//! required arguments. Kept as development aids next to the real commands.
 
 use std::{
     sync::{
@@ -12,14 +12,13 @@ use std::{
 };
 
 use askoala_core::{
-    provider::{ActionOutcome, ArgumentMode, CommandInfo, Provider, QueryContext},
+    provider::{ArgumentMode, CommandInfo, Provider, QueryContext},
     view::{Action, Detail, DetailView, Icon, ListItem, ListView, Status, View},
 };
-use tracing::info;
 
-pub const ROOT_COMMAND: &str = "launch";
-
-fn builtins() -> Vec<Arc<dyn Provider>> {
+/// The demo commands.
+#[must_use]
+pub fn providers() -> Vec<Arc<dyn Provider>> {
     vec![
         Arc::new(Numbers),
         Arc::new(Lorem),
@@ -28,26 +27,6 @@ fn builtins() -> Vec<Arc<dyn Provider>> {
         Arc::new(Flaky::default()),
         Arc::new(Echo),
     ]
-}
-
-/// Command ids external plugins must not take.
-#[must_use]
-pub fn reserved_ids() -> Vec<String> {
-    std::iter::once(ROOT_COMMAND.to_owned())
-        .chain(builtins().iter().map(|provider| provider.info().id))
-        .collect()
-}
-
-/// All fake providers plus `extra` (external plugins); `launch` lists every
-/// other command.
-#[must_use]
-pub fn providers(extra: Vec<Arc<dyn Provider>>) -> Vec<Arc<dyn Provider>> {
-    let mut others = builtins();
-    others.extend(extra);
-    let commands = others.iter().map(|provider| provider.info()).collect();
-    let mut all: Vec<Arc<dyn Provider>> = vec![Arc::new(Launch { commands })];
-    all.extend(others);
-    all
 }
 
 fn command(id: &str, name: &str, description: &str, aliases: &[&str], glyph: &str) -> CommandInfo {
@@ -75,75 +54,6 @@ fn list(items: Vec<ListItem>) -> Option<View> {
         items,
         ..ListView::default()
     }))
-}
-
-struct Launch {
-    commands: Vec<CommandInfo>,
-}
-
-const APPS: &[(&str, &str, &str)] = &[
-    ("firefox", "Firefox", "Web Browser"),
-    ("nautilus", "Files", "Access and organize files"),
-    ("ptyxis", "Terminal", "Use the command line"),
-    ("settings", "Settings", "Change system settings"),
-    ("text-editor", "Text Editor", "Edit text files"),
-    ("calculator", "Calculator", "Perform arithmetic"),
-    ("zed", "Zed", "Code editor"),
-    ("chrome", "Google Chrome", "Access the Internet"),
-];
-
-impl Provider for Launch {
-    fn info(&self) -> CommandInfo {
-        command(
-            ROOT_COMMAND,
-            "Search",
-            "Applications and commands",
-            &[],
-            "⌕",
-        )
-    }
-
-    fn query(&self, query: &str, cx: &QueryContext) {
-        let commands = self
-            .commands
-            .iter()
-            .filter(|command| matches(&format!("{} {}", command.name, command.id), query))
-            .map(|command| ListItem {
-                id: format!("command:{}", command.id),
-                title: command.name.clone(),
-                subtitle: Some(command.description.clone()),
-                icon: command.icon.clone(),
-                accessories: vec![format!(
-                    "{} …",
-                    command.aliases.first().unwrap_or(&command.id)
-                )],
-                actions: vec![Action::open_command(&command.id)],
-                ..ListItem::default()
-            });
-        let apps = APPS.iter().filter(|(_, name, _)| matches(name, query)).map(
-            |(id, name, description)| ListItem {
-                id: format!("app:{id}"),
-                title: (*name).to_owned(),
-                subtitle: Some((*description).to_owned()),
-                icon: Some(Icon::Glyph(name[..1].to_owned())),
-                accessories: vec!["Application".to_owned()],
-                actions: vec![
-                    Action::provider("open", "Open Application"),
-                    Action::copy(*name),
-                ],
-                ..ListItem::default()
-            },
-        );
-        cx.send(list(apps.chain(commands).collect()), Status::Ready);
-    }
-
-    fn invoke(&self, item_id: &str, action_id: &str) -> ActionOutcome {
-        info!(
-            item_id,
-            action_id, "fake launch action (no application is started in P2)"
-        );
-        ActionOutcome::CloseWindow
-    }
 }
 
 /// 10 000 items to check virtual scrolling and filtering speed.
@@ -384,7 +294,7 @@ mod tests {
     use super::providers;
 
     fn run(id: &str, query: &str) -> Vec<ViewUpdate> {
-        let provider = providers(Vec::new())
+        let provider = providers()
             .into_iter()
             .find(|provider| provider.info().id == id)
             .unwrap();
@@ -404,16 +314,6 @@ mod tests {
             Some(View::List(list)) => list.items.len(),
             _ => 0,
         }
-    }
-
-    #[test]
-    fn launch_lists_apps_and_every_other_command() {
-        let updates = run("launch", "");
-        assert_eq!(
-            item_count(&updates[0]),
-            super::APPS.len() + providers(Vec::new()).len() - 1
-        );
-        assert_eq!(item_count(&run("launch", "fire")[0]), 1);
     }
 
     #[test]
@@ -437,7 +337,7 @@ mod tests {
 
     #[test]
     fn stream_stops_when_cancelled() {
-        let provider = providers(Vec::new())
+        let provider = providers()
             .into_iter()
             .find(|provider| provider.info().id == "stream")
             .unwrap();
@@ -459,7 +359,7 @@ mod tests {
 
     #[test]
     fn flaky_alternates_error_and_success() {
-        let provider = providers(Vec::new())
+        let provider = providers()
             .into_iter()
             .find(|provider| provider.info().id == "flaky")
             .unwrap();

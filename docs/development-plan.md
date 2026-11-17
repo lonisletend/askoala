@@ -2,7 +2,7 @@
 
 文档状态：执行中  
 最后更新：2026-11-15  
-总体状态：P0–P3 已完成，下一步进入 P4
+总体状态：P0–P3 已完成，P4 进行中
 
 ## 1. 计划规则
 
@@ -23,8 +23,8 @@
 | P1 | 工程基础、单实例与平台桥接 | 1.5-2 周 | 已完成 | workspace、CLI、D-Bus、GNOME 窗口桥接 |
 | P2 | UI 外壳与会话路由 | 1-2 周 | 已完成 | 可唤醒的输入、列表、明细、面板 |
 | P3 | 插件协议、SDK 与运行时 | 2 周 | 已完成 | 外部插件协议、监管、mock plugin |
-| P4 | launch 插件 | 1-2 周 | 待开始 | 应用/插件索引、搜索、启动、刷新 |
-| P5 | plugin 管理插件 | 1 周 | 待开始 | 安装、启停、权限、快捷键命令 |
+| P4 | launch 插件 | 1-2 周 | 已完成 | 应用/插件索引、搜索、启动、刷新 |
+| P5 | plugin 管理插件 | 1 周 | 进行中 | 安装、启停、权限、快捷键命令 |
 | P6 | clip-stack 与 GNOME 增强能力 | 1.5-2 周 | 待开始 | 历史记录、回填、模糊增强 |
 | P7 | 安全、性能与可靠性 | 1-2 周 | 待开始 | 沙箱、熔断、性能达标、诊断 |
 | P8 | Fedora 42 打包与发布 | 1 周 | 待开始 | RPM、升级测试、发布文档 |
@@ -152,19 +152,26 @@ Panel 视图推迟到 P5 按需实现；窗口固定尺寸，不做动态高度�
 
 目标：交付默认搜索、应用启动和插件入口。
 
+2026-11-17 调整：launch 作为内置进程内 `Provider` 实现（P3 调研结论），命令
+入口来自 P3 发现的插件和其余内置命令；启动走 `gio launch`（GIO 实现 Desktop
+Entry 字段码和 D-Bus 激活，且不经过 shell）并包进 `systemd-run --user --scope`
+脱离 daemon 的 cgroup；首版用内存索引，不做磁盘缓存（扫描 200 个 entry 约数
+十毫秒，常驻进程只在启动和变更时扫描）。
+
 任务：
 
-- [ ] 扫描 XDG、系统、用户和 Flatpak Desktop Entry。
-- [ ] 正确实现 Desktop Entry 可见性和 `TryExec` 过滤。
-- [ ] 扫描启用的插件 manifest 并加入索引。
-- [ ] 实现磁盘缓存、schema、增量更新和损坏重建。
-- [ ] 实现目录监听和默认 5 分钟兜底刷新。
-- [ ] 实现图标主题解析、异步加载和缓存。
-- [ ] 使用 `nucleo-matcher` 实现模糊匹配。
-- [ ] 加入 frecency 排序，并为排序建立确定性测试。
-- [ ] 通过 GIO 安全启动应用并记录使用事件。
-- [ ] 实现空查询、无匹配、刷新中和数据源错误状态。
-- [ ] 建立 1k/10k/50k 条目的基准测试。
+- [x] 扫描 `$XDG_DATA_HOME` 与 `$XDG_DATA_DIRS`（含 Flatpak export）下的
+  Desktop Entry，按 desktop file ID 去重。
+- [x] 正确实现 `Type`、`Hidden`、`NoDisplay`、`OnlyShowIn`、`NotShowIn` 和
+  `TryExec` 过滤，以及本地化 `Name[zh_CN]` 等字段。
+- [x] 将内置命令和外部插件作为命令条目加入索引。
+- [x] 使用 `notify` 监听目录变更并重建索引，默认 5 分钟兜底刷新。
+- [x] 按 Freedesktop Icon Theme 规范解析图标（当前主题 → hicolor → pixmaps）。
+- [x] 使用 `nucleo-matcher` 模糊匹配名称、通用名称、关键词、可执行名和 alias。
+- [x] 加入 frecency 排序（使用次数 + 最近使用时间衰减），排序有确定性测试。
+- [x] 安全启动应用并在 SQLite 中记录使用事件。
+- [x] 实现空查询、无匹配和数据源错误状态。
+- [x] 建立 1k/10k/50k 条目的查询耗时测试。
 
 验收门槛：系统菜单中可见的应用能被发现并启动；隐藏项不会泄漏；安装或删除
 Desktop Entry 后索引会更新；常见规模查询 P95 低于 50 ms。
@@ -275,13 +282,47 @@ cargo test --workspace --all-features
 | P1 工程实现 | 已完成 | workspace、CLI/D-Bus、双 backend、doctor、CI 和安装脚本 |
 | P1 自动验证 | 已完成 | 21 个测试及 fallback/systemd/并发冷启动端到端检查通过 |
 | P1 实机验收 | 已完成 | 19 项全部通过，记录见 `docs/p1-validation.md` |
+| P2 UI 外壳与会话路由 | 已完成 | 会话状态机、动作面板、分层 Esc，实机验收通过 |
+| P3 插件协议与运行时 | 已完成 | 协议 v1、SDK、监管与熔断、hello 插件实机通过 |
+| P4 launch | 已完成 | 应用索引、搜索、frecency、Shell 激活，实机验收通过 |
 
-当前下一步：开始 P4 launch 插件，用真实的应用索引、搜索和启动替换 fake
-`launch`。
+当前下一步：开始 P5 plugin 管理插件。
 
 ## 14. 进度日志
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
+
+### 2026-11-18（P4 launch 完成）
+
+- 阶段：P4 launch 插件，状态从“进行中”更新为“已完成”。
+- 实机反馈修复：扩展 v8 的 `LaunchApp` 改用
+  `activate_full(-1, get_current_time_roundtrip())`，D-Bus 调用没有输入事件，
+  `activate()` 的旧时间戳会被 Mutter 防抢焦点降级为“已就绪”通知；动作运行中
+  失焦时等待动作结果再决定关闭原因，否则被激活的应用先抢走焦点，窗口按“失焦”
+  关闭并保留了输入。
+- 验证：fmt、严格 clippy、81 个测试通过；用户实机确认终端与 Chrome 已运行时
+  被调到前台、无“已就绪”通知，“Open New Window”打开新窗口，打开应用后输入
+  清空，Esc/失焦关闭仍保留输入。
+- 注意：`install-dev` 后需结束旧 daemon（扩展会用新二进制重新拉起）。
+- 阻塞：无。
+
+### 2026-11-17（P4 launch 实现）
+
+- 阶段：P4 launch 插件，状态从“待开始”更新为“进行中”。
+- 完成：新增 `askoala-launch`：Desktop Entry 解析（本地化、转义、`\;` 列表）、
+  可见性规则、按 desktop file ID 去重扫描、Icon Theme 解析与缓存、
+  `nucleo-matcher` 模糊匹配（名称加权）、7 天半衰期 frecency 与 SQLite
+  `launch_usage`、`notify` 监听加 500 ms 去抖和 5 分钟兜底重建、`gio launch`
+  经 `systemd-run --scope` 启动。daemon 根命令改为真实 launch；fake 只保留演示
+  命令。
+- 验证：fmt、严格 clippy、79 个测试通过；release 查询 P95：1k 0.3 ms、10k 2.9 ms、
+  50k 17.8 ms；集成测试覆盖 NoDisplay 不泄漏、新增/删除 entry 后自动更新。实机
+  索引 80 项（73 个可见应用与独立脚本计数一致，加 7 个命令），构建 351 ms。
+- 实机反馈修复：执行动作后清空输入，Esc/失焦关闭的输入 90 秒内恢复
+  （`window.restore_query_seconds`，替代 `clear_query_on_hide`）；打开已运行应用
+  改为与 Dash 一致的聚焦现有窗口，经扩展 v7 `app-launch-v1` 调用 Shell，消除
+  `gio launch` 无激活令牌导致的“已就绪”通知，动作面板新增“Open New Window”。
+- 阻塞：扩展 v7 需重新登录后实机复验（已于 2026-11-18 完成）。
 
 ### 2026-11-17（P3 插件协议、SDK 与运行时完成）
 

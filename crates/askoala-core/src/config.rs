@@ -51,14 +51,17 @@ impl AppearanceMode {
 #[serde(default)]
 pub struct WindowConfig {
     pub hide_on_focus_loss: bool,
-    pub clear_query_on_hide: bool,
+    /// After Escape or focus loss, the next show restores the input if it
+    /// opens within this many seconds; 0 always starts empty. Running an
+    /// action always clears the input.
+    pub restore_query_seconds: u64,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
             hide_on_focus_loss: true,
-            clear_query_on_hide: false,
+            restore_query_seconds: 90,
         }
     }
 }
@@ -135,6 +138,12 @@ mod tests {
         assert_eq!(created, AppConfig::default());
         assert_eq!(loaded, created);
         assert!(paths.config_file().is_file());
+    }
+
+    #[test]
+    fn retired_keys_are_ignored() {
+        let config: AppConfig = toml::from_str("[window]\nclear_query_on_hide = true\n").unwrap();
+        assert_eq!(config.window, WindowConfig::default());
     }
 
     #[test]

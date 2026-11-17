@@ -25,6 +25,8 @@ pub const GNOME_PROTOCOL_VERSION: u32 = 2;
 pub const LAUNCHER_SUPERVISOR_CAPABILITY: &str = "launcher-supervisor-v1";
 /// `ConfigureWindows`: center new windows and optionally blur behind them.
 pub const WINDOW_STYLE_CAPABILITY: &str = "window-style-v1";
+/// `LaunchApp`: activate or launch applications the way the Dash does.
+pub const APP_LAUNCH_CAPABILITY: &str = "app-launch-v1";
 /// Environment variable the extension sets on the daemon it supervises.
 pub const SUPERVISOR_ENV: &str = "ASKOALA_SUPERVISOR";
 pub const GNOME_SUPERVISOR: &str = "gnome-shell";
@@ -158,6 +160,16 @@ impl GnomeExtension {
     /// Returns an error when the extension call fails.
     pub fn configure_windows(&self, app_id: &str, blur: bool) -> Result<bool, PlatformError> {
         self.call("ConfigureWindows", &(app_id, blur))
+    }
+
+    /// Focuses a running application or launches it; with `new_window`, asks
+    /// it for another window. Returns the extension's result string.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn launch_app(&self, desktop_id: &str, new_window: bool) -> Result<String, PlatformError> {
+        self.call("LaunchApp", &(desktop_id, new_window))
     }
 
     fn call<B, R>(&self, method: &str, body: &B) -> Result<R, PlatformError>

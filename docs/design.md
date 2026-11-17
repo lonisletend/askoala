@@ -143,8 +143,10 @@ askoala --toggle --plugin plugin
 | toggle | 新建窗口 | 销毁窗口 |
 | hide | 无操作 | 销毁窗口 |
 
-Esc 和失焦（`window.hide_on_focus_loss`，默认开启）同样销毁窗口。查询文本由
-daemon 保存并在下次显示时恢复，`window.clear_query_on_hide` 可改为清空。
+Esc 和失焦（`window.hide_on_focus_loss`，默认开启）同样销毁窗口。执行动作
+（启动应用、复制等）后输入清空；Esc、失焦或 hide 关闭时 daemon 保存输入，若
+`window.restore_query_seconds`（默认 90，0 表示总是清空）内再次显示则恢复，便于
+误关后继续。
 
 选择这一模型的依据：
 
@@ -313,24 +315,38 @@ SDK 提供：
 
 ### 8.1 launch
 
-`launch` 在守护进程启动时预启动，负责应用和插件索引。
+`launch` 是内置的进程内 `Provider`（crate `askoala-launch`），也是根命令，负责
+应用和命令索引。
 
 数据源：
 
-- `$XDG_DATA_HOME/applications`。
-- `$XDG_DATA_DIRS/*/applications`。
-- 用户和系统 Flatpak export share 目录。
-- 系统与用户插件 manifest。
+- `$XDG_DATA_HOME/applications` 和 `$XDG_DATA_DIRS/*/applications`（Fedora 默认
+  包含用户与系统 Flatpak export），子目录中的 entry 以 `-` 连接成 desktop file ID；
+  同一 ID 以先出现的目录为准，被遮蔽的 entry 即使 `Hidden` 也会隐藏系统同名项。
+- 内置命令和 P3 发现的外部插件，作为“命令”条目。
 
 行为要求：
 
-- 遵守 `Hidden`、`NoDisplay`、`OnlyShowIn`、`NotShowIn` 和 `TryExec`。
-- 使用文件路径、mtime 和摘要做增量缓存。
-- 使用 `notify` 监听数据源，并每 5 分钟进行一次兜底扫描。
-- 使用 `nucleo-matcher` 模糊匹配名称、通用名称、关键词和插件 alias。
-- 将匹配分、使用频率和最近使用时间组合排序。
-- 按 Freedesktop Icon Theme 规范解析和缓存图标。
-- 通过 GIO 启动应用，不能把 Desktop Entry 的 `Exec` 交给 shell。
+- 只收录 `Type=Application`；遵守 `Hidden`、`NoDisplay`、`OnlyShowIn`、
+  `NotShowIn`（对照 `$XDG_CURRENT_DESKTOP`）和 `TryExec`（在 `PATH` 中可执行）。
+- 本地化字段按 `LC_MESSAGES`/`LANG` 选取，如 `Name[zh_CN]` → `Name[zh]` → `Name`。
+- 使用 `notify` 监听所有数据源目录，变更后 500 ms 去抖重建；另每 5 分钟兜底重建。
+  首版为内存索引，daemon 启动时后台构建。
+- 使用 `nucleo-matcher` 模糊匹配名称、通用名称、关键词、可执行名和命令 alias；
+  名称命中优先于其他字段。
+- 排序分数 = 匹配分 + frecency 加成；frecency 为每次使用按 7 天半衰期衰减后的
+  和，空查询时按 frecency 排序。使用记录存 SQLite `launch_usage` 表。
+- 按 Freedesktop Icon Theme 规范解析图标：绝对路径直接使用；否则在当前主题
+  （`gsettings org.gnome.desktop.interface icon-theme`）及其 `Inherits`、`hicolor`、
+  `/usr/share/pixmaps` 中查找，优先 SVG 和接近 48 px 的尺寸，结果缓存。
+- 打开应用与 Dash 一致：已运行则聚焦现有窗口，否则启动；动作面板中的
+  “Open New Window”请求新窗口。扩展具备 `app-launch-v1` 时经 `LaunchApp` 调用
+  `Shell.App.activate_full(-1, get_current_time_roundtrip())`/`open_new_window()`：D-Bus 调用没有输入事件，必须显式取新的服务器时间戳，否则 Mutter 的防抢焦点
+  机制只会弹出“已就绪”通知而不把窗口调到前台。
+- 无扩展时执行 `systemd-run --user --scope --collect -- gio launch <desktop file>`：GIO
+  负责字段码、`DBusActivatable` 和 startup 通知，不经过 shell；scope 让应用脱离
+  daemon 所在 cgroup，daemon 重启不会结束应用。缺少 `systemd-run` 时直接执行
+  `gio launch`。
 
 性能目标：常驻唤醒到可输入低于 100 ms；常见规模下查询 P95 低于 50 ms；
 索引刷新不阻塞 UI。
@@ -372,7 +388,7 @@ GNOME 完整后端流程：
 - 通过 `com.lonestack.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小
   D-Bus 接口。
 
-协议版本 2，扩展包版本 6：
+协议版本 2，扩展包版本 7：
 
 | 方法 | 签名 | capability |
 | --- | --- | --- |
@@ -381,6 +397,7 @@ GNOME 完整后端流程：
 | `EnsureLauncher` | `() -> b` | `launcher-supervisor-v1` |
 | `GetLauncherState` | `(s app_id) -> (b running, s pid, s window)`，window 为 `missing`/`listed`/`hidden` | `launcher-supervisor-v1` |
 | `ConfigureWindows` | `(s app_id, b blur) -> b` | `window-style-v1` |
+| `LaunchApp` | `(s desktop_id, b new_window) -> s`，结果为 `activated`/`launched`/`new-window`/`not-found` | `app-launch-v1` |
 
 调用方不能只依赖扩展包版本判断能力，必须同时检查协议版本和 capability。daemon
 监听扩展总线名的 owner 变化，扩展重新出现时重新配置并尝试移交给受监管 daemon。

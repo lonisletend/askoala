@@ -123,6 +123,11 @@ pub struct LauncherView {
     backend: SharedString,
     panel_alpha: f32,
     was_active: bool,
+    /// Provider actions still running on background threads.
+    running_actions: usize,
+    /// Focus was lost while an action ran. Opening an app takes focus before
+    /// `invoke` returns, so the outcome decides how the window closes.
+    focus_lost_during_action: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -149,7 +154,11 @@ impl LauncherView {
                     view.was_active = true;
                 } else if view.was_active {
                     view.was_active = false;
-                    cx.emit(LauncherEvent::FocusLost);
+                    if view.running_actions > 0 {
+                        view.focus_lost_during_action = true;
+                    } else {
+                        cx.emit(LauncherEvent::FocusLost);
+                    }
                 }
             }));
         }
@@ -187,6 +196,8 @@ impl LauncherView {
                 TRANSLUCENT_PANEL_ALPHA
             },
             was_active: false,
+            running_actions: 0,
+            focus_lost_during_action: false,
             _subscriptions: subscriptions,
         }
     }
@@ -248,8 +259,9 @@ impl LauncherView {
                             let outcome = provider.invoke(&item_id, &action_id);
                             let _ = events.unbounded_send(Incoming::Outcome(outcome));
                         });
-                    if let Err(error) = spawned {
-                        warn!(%error, command, "failed to start provider action");
+                    match spawned {
+                        Ok(_) => self.running_actions += 1,
+                        Err(error) => warn!(%error, command, "failed to start provider action"),
                     }
                 }
             }
@@ -266,8 +278,14 @@ impl LauncherView {
     }
 
     fn finish_action(&mut self, outcome: ActionOutcome, cx: &mut Context<Self>) {
+        self.running_actions = self.running_actions.saturating_sub(1);
+        let focus_lost = self.running_actions == 0 && self.focus_lost_during_action;
+        if self.running_actions == 0 {
+            self.focus_lost_during_action = false;
+        }
         match outcome {
             ActionOutcome::CloseWindow => cx.emit(LauncherEvent::ActionDone),
+            _ if focus_lost => cx.emit(LauncherEvent::FocusLost),
             ActionOutcome::KeepOpen => {}
             ActionOutcome::Refresh => {
                 let effect = self.session.refresh();

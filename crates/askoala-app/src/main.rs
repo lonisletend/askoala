@@ -3,16 +3,23 @@ mod cli;
 mod dbus;
 mod doctor;
 
-use std::{cell::RefCell, process::ExitCode, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    process::ExitCode,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result};
 use askoala_core::{
     AppConfig, AppPaths, AppearanceMode, CommandRequest, Database, WindowStep, plan_window,
-    provider::ProviderSet,
+    provider::{Provider, ProviderSet},
 };
+use askoala_launch::{AppActivator, LaunchConfig, LaunchProvider};
 use askoala_platform_linux::{
-    GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, SUPERVISOR_ENV,
-    WINDOW_STYLE_CAPABILITY, watch_extension,
+    APP_LAUNCH_CAPABILITY, GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY,
+    SUPERVISOR_ENV, WINDOW_STYLE_CAPABILITY, watch_extension,
 };
 use askoala_plugin_runtime::RuntimeConfig;
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
@@ -62,7 +69,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
 #[derive(Clone, Copy, Debug)]
 struct DaemonOptions {
     hide_on_focus_loss: bool,
-    clear_query_on_hide: bool,
+    restore_query: Duration,
     appearance: AppearanceMode,
     /// Started by the GNOME extension, which keeps the window out of the
     /// window list. Only such a daemon may replace another one.
@@ -79,7 +86,7 @@ fn run_daemon() -> Result<ExitCode> {
     );
     let options = DaemonOptions {
         hide_on_focus_loss: config.window.hide_on_focus_loss,
-        clear_query_on_hide: config.window.clear_query_on_hide,
+        restore_query: Duration::from_secs(config.window.restore_query_seconds),
         appearance: config.appearance.mode,
         supervised: std::env::var(SUPERVISOR_ENV).is_ok_and(|value| value == GNOME_SUPERVISOR),
     };
@@ -121,8 +128,9 @@ fn run_daemon() -> Result<ExitCode> {
 struct Daemon {
     options: DaemonOptions,
     window: Option<OpenWindow>,
-    /// Query restored into the next window unless `clear_query_on_hide`.
-    query: SharedString,
+    /// Input of the last dismissed window and when it was dismissed; restored
+    /// if the next show comes within `restore_query`.
+    saved_query: Option<(SharedString, Instant)>,
     /// The GNOME extension blurs behind new windows.
     blurred: bool,
     /// Requests are deferred while the supervised daemon takes over.
@@ -138,12 +146,20 @@ struct OpenWindow {
 
 type SharedDaemon = Rc<RefCell<Daemon>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloseReason {
+    /// An action ran (app launched, text copied).
+    ActionDone,
+    /// Escape, focus loss or a hide request.
+    Dismissed,
+}
+
 impl Daemon {
     fn new(options: DaemonOptions, providers: Arc<ProviderSet>) -> Self {
         Self {
             options,
             window: None,
-            query: SharedString::default(),
+            saved_query: None,
             blurred: false,
             handing_off: false,
             providers,
@@ -184,7 +200,7 @@ impl Daemon {
                 }
             }
             WindowStep::Close => {
-                Self::close(daemon, cx);
+                Self::close(daemon, CloseReason::Dismissed, cx);
                 CommandResponse::accepted("hidden")
             }
             WindowStep::Nothing => CommandResponse::accepted("hidden"),
@@ -207,7 +223,12 @@ impl Daemon {
                     hide_on_focus_loss: daemon.options.hide_on_focus_loss,
                     providers: Arc::clone(&daemon.providers),
                 },
-                daemon.query.clone(),
+                daemon
+                    .saved_query
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < daemon.options.restore_query)
+                    .map(|(query, _)| query.clone())
+                    .unwrap_or_default(),
             )
         };
         let handle = open_launcher_window(cx, window_options, query, request)?;
@@ -218,7 +239,12 @@ impl Daemon {
         let events = cx.subscribe(&view, move |_view, event: &LauncherEvent, cx| {
             if let Some(daemon) = weak.upgrade() {
                 info!(?event, "launcher window dismissed");
-                Self::close(&daemon, cx);
+                let reason = if *event == LauncherEvent::ActionDone {
+                    CloseReason::ActionDone
+                } else {
+                    CloseReason::Dismissed
+                };
+                Self::close(&daemon, reason, cx);
             }
         });
         daemon.borrow_mut().window = Some(OpenWindow {
@@ -228,11 +254,10 @@ impl Daemon {
         Ok(())
     }
 
-    fn close(daemon: &SharedDaemon, cx: &mut App) {
+    fn close(daemon: &SharedDaemon, reason: CloseReason, cx: &mut App) {
         let Some(window) = daemon.borrow_mut().window.take() else {
             return;
         };
-        let clear = daemon.borrow().options.clear_query_on_hide;
         let query = window
             .handle
             .update(cx, |view, window, cx| {
@@ -241,10 +266,10 @@ impl Daemon {
                 query
             })
             .unwrap_or_default();
-        daemon.borrow_mut().query = if clear {
-            SharedString::default()
-        } else {
-            query
+        daemon.borrow_mut().saved_query = match reason {
+            // The user finished; the next show starts fresh.
+            CloseReason::ActionDone => None,
+            CloseReason::Dismissed => Some((query, Instant::now())),
         };
     }
 
@@ -269,7 +294,7 @@ impl Daemon {
         match extension.ensure_launcher() {
             Ok(true) => {
                 info!("handing over to the daemon supervised by the GNOME extension");
-                Self::close(daemon, cx);
+                Self::close(daemon, CloseReason::Dismissed, cx);
                 daemon.borrow_mut().handing_off = true;
                 // Success ends this process from dbus::hold_connection.
                 let weak = Rc::downgrade(daemon);
@@ -290,22 +315,51 @@ impl Daemon {
 
 /// Built-in providers plus external plugins found on the search path.
 fn load_providers(paths: &AppPaths) -> ProviderSet {
+    let demos = askoala_fake_providers::providers();
+    let mut reserved: Vec<String> = demos.iter().map(|provider| provider.info().id).collect();
+    reserved.push(askoala_launch::COMMAND_ID.to_owned());
+
     let config = RuntimeConfig {
         host_version: env!("CARGO_PKG_VERSION").to_owned(),
         data_dir: paths.data_dir.clone(),
     };
-    let (plugins, discovery) =
-        askoala_plugin_runtime::load_plugins(&config, &askoala_fake_providers::reserved_ids());
+    let (plugins, discovery) = askoala_plugin_runtime::load_plugins(&config, &reserved);
     for (dir, problem) in &discovery.problems {
         warn!(dir = %dir.display(), problem, "skipping plugin");
     }
     for plugin in &discovery.plugins {
         info!(id = %plugin.manifest.id, dir = %plugin.dir.display(), "found plugin");
     }
-    ProviderSet::new(
-        askoala_fake_providers::ROOT_COMMAND,
-        askoala_fake_providers::providers(plugins),
+
+    let mut commands: Vec<Arc<dyn Provider>> = demos;
+    commands.extend(plugins);
+    let launch = LaunchProvider::new(
+        LaunchConfig::from_env(paths.database_file()),
+        commands.iter().map(|provider| provider.info()).collect(),
     )
+    .with_activator(Arc::new(ShellActivator));
+    let mut providers: Vec<Arc<dyn Provider>> = vec![Arc::new(launch)];
+    providers.extend(commands);
+    ProviderSet::new(askoala_launch::COMMAND_ID, providers)
+}
+
+/// Opens apps through the GNOME extension when it offers `app-launch-v1`.
+struct ShellActivator;
+
+impl AppActivator for ShellActivator {
+    fn activate(&self, desktop_id: &str, new_window: bool) -> Result<bool, String> {
+        let Ok(extension) = GnomeExtension::connect() else {
+            return Ok(false);
+        };
+        if !extension.has_capability(APP_LAUNCH_CAPABILITY) {
+            return Ok(false);
+        }
+        let result = extension
+            .launch_app(desktop_id, new_window)
+            .map_err(|error| error.to_string())?;
+        info!(desktop_id, %result, "opened application through GNOME Shell");
+        Ok(result != "not-found")
+    }
 }
 
 /// Tells the extension how to style new windows; returns whether blur is on.
