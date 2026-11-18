@@ -17,7 +17,7 @@ use std::{
         mpsc::{self, RecvTimeoutError},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use askoala_core::{
@@ -45,6 +45,8 @@ const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const CRASH_LIMIT: usize = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(16);
 const MAX_LOG_LINE: usize = 4096;
+/// Recent errors kept for the plugin manager's detail pane.
+const RECENT_ERRORS: usize = 5;
 
 /// Host settings shared by all plugins.
 #[derive(Clone, Debug)]
@@ -60,6 +62,8 @@ pub struct ExternalPlugin {
 
 struct Inner {
     manifest: Manifest,
+    /// Capabilities the user granted; a subset of the manifest's.
+    granted: Vec<String>,
     executable: PathBuf,
     dir: PathBuf,
     config: RuntimeConfig,
@@ -75,6 +79,22 @@ struct State {
     next_start: Option<Instant>,
     /// Circuit breaker: no starts before this time.
     open_until: Option<Instant>,
+    /// Newest last.
+    errors: Vec<(SystemTime, String)>,
+    /// Removed or disabled; never starts again.
+    retired: bool,
+}
+
+/// Runtime health shown by the plugin manager.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Health {
+    pub pid: Option<u32>,
+    /// Crashes within the last minute.
+    pub recent_crashes: usize,
+    /// Seconds until the circuit breaker closes.
+    pub breaker_open_for: Option<u64>,
+    /// Newest last.
+    pub errors: Vec<(SystemTime, String)>,
 }
 
 struct Connection {
@@ -87,10 +107,24 @@ struct Connection {
 }
 
 impl ExternalPlugin {
+    /// `granted` limits what `host/call` accepts; capabilities the manifest
+    /// does not declare are dropped.
     #[must_use]
-    pub fn new(dir: PathBuf, manifest: Manifest, config: &RuntimeConfig) -> Self {
+    pub fn new(
+        dir: PathBuf,
+        manifest: Manifest,
+        granted: &[String],
+        config: &RuntimeConfig,
+    ) -> Self {
+        let granted = manifest
+            .capabilities
+            .iter()
+            .filter(|capability| granted.contains(capability))
+            .cloned()
+            .collect();
         Self {
             inner: Arc::new(Inner {
+                granted,
                 executable: dir.join(&manifest.entrypoint),
                 storage: PluginStorage::new(&config.data_dir, &manifest.id),
                 dir,
@@ -110,6 +144,77 @@ impl ExternalPlugin {
             .as_ref()
             .filter(|connection| connection.alive.load(Ordering::Acquire))
             .map(|connection| lock(&connection.child).id())
+    }
+
+    #[must_use]
+    pub fn manifest(&self) -> &Manifest {
+        &self.inner.manifest
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &PathBuf {
+        &self.inner.dir
+    }
+
+    #[must_use]
+    pub fn granted(&self) -> &[String] {
+        &self.inner.granted
+    }
+
+    #[must_use]
+    pub fn health(&self) -> Health {
+        let pid = self.pid();
+        let state = lock(&self.inner.state);
+        let now = Instant::now();
+        Health {
+            pid,
+            recent_crashes: state
+                .crashes
+                .iter()
+                .filter(|at| now.duration_since(**at) < CRASH_WINDOW)
+                .count(),
+            breaker_open_for: state
+                .open_until
+                .filter(|until| *until > now)
+                .map(|until| (until - now).as_secs() + 1),
+            errors: state.errors.clone(),
+        }
+    }
+
+    /// Stops the process and clears backoff and the circuit breaker; the
+    /// next query starts it again.
+    pub fn restart(&self) {
+        let connection = {
+            let mut state = lock(&self.inner.state);
+            state.crashes.clear();
+            state.next_start = None;
+            state.open_until = None;
+            state.connection.take()
+        };
+        if let Some(connection) = connection {
+            info!(plugin = %self.inner.manifest.id, "restarting plugin");
+            connection.terminate();
+        }
+    }
+
+    /// Stops the process for good, e.g. after the plugin was disabled or
+    /// uninstalled while a window still holds this provider.
+    pub fn retire(&self) {
+        let connection = {
+            let mut state = lock(&self.inner.state);
+            state.retired = true;
+            state.connection.take()
+        };
+        if let Some(connection) = connection {
+            info!(plugin = %self.inner.manifest.id, "stopping plugin");
+            connection.terminate();
+        }
+    }
+}
+
+impl Drop for ExternalPlugin {
+    fn drop(&mut self) {
+        self.retire();
     }
 }
 
@@ -183,6 +288,10 @@ impl Provider for ExternalPlugin {
             }) => ActionOutcome::Refresh,
             Err(error) => {
                 warn!(plugin = %self.inner.manifest.id, %error, "plugin action failed");
+                Inner::record_error(
+                    &mut lock(&self.inner.state),
+                    &format!("action {action_id} failed: {error}"),
+                );
                 ActionOutcome::KeepOpen
             }
         }
@@ -201,6 +310,9 @@ impl Inner {
                 .filter(|connection| connection.alive.load(Ordering::Acquire))
             {
                 return Ok(Arc::clone(connection));
+            }
+            if state.retired {
+                return Err(format!("{} was disabled or removed", this.manifest.name));
             }
             let now = Instant::now();
             if let Some(until) = state.open_until {
@@ -242,8 +354,10 @@ impl Inner {
                 Ok(connection)
             }
             Err(error) => {
+                let message = format!("{} failed to start: {error}", this.manifest.name);
+                Self::record_error(&mut state, &message);
                 Self::record_crash(&this.manifest.id, &mut state);
-                Err(format!("{} failed to start: {error}", this.manifest.name))
+                Err(message)
             }
         }
     }
@@ -292,7 +406,7 @@ impl Inner {
             .spawn(move || reader_inner.read_loop(&reader_connection, stdout))
             .map_err(|error| error.to_string())?;
 
-        let granted: Vec<String> = this.manifest.capabilities.clone();
+        let granted = this.granted.clone();
         let result = connection
             .request(
                 method::INITIALIZE,
@@ -387,9 +501,9 @@ impl Inner {
         }
     }
 
-    /// Capability broker: only capabilities declared in the manifest pass.
+    /// Capability broker: only granted capabilities pass.
     fn host_call(&self, call: &HostCallParams) -> Result<Value, RpcError> {
-        if !self.manifest.capabilities.contains(&call.capability) {
+        if !self.granted.contains(&call.capability) {
             warn!(plugin = %self.manifest.id, capability = %call.capability, "denied host call");
             return Err(RpcError::new(
                 error_code::CAPABILITY_DENIED,
@@ -431,8 +545,16 @@ impl Inner {
             .is_some_and(|current| Arc::ptr_eq(current, connection))
         {
             state.connection = None;
+            Self::record_error(&mut state, &format!("{} {reason}", self.manifest.name));
             Self::record_crash(&self.manifest.id, &mut state);
         }
+    }
+
+    fn record_error(state: &mut State, message: &str) {
+        if state.errors.len() == RECENT_ERRORS {
+            state.errors.remove(0);
+        }
+        state.errors.push((SystemTime::now(), message.to_owned()));
     }
 
     fn record_crash(id: &str, state: &mut State) {

@@ -40,6 +40,9 @@ pub enum ActionOutcome {
     KeepOpen,
     /// Re-run the current query.
     Refresh,
+    /// Clear the command's argument, keeping the command, and query again;
+    /// e.g. after installing from a typed path.
+    ClearArguments,
 }
 
 type Sink = Arc<dyn Fn(ViewUpdate) + Send + Sync>;

@@ -59,6 +59,8 @@ pub(crate) enum DaemonEvent {
     Command(CommandEnvelope),
     /// The GNOME extension (re)acquired its bus name.
     ExtensionAppeared,
+    /// Plugins were installed, removed or changed state.
+    PluginsChanged,
 }
 
 /// Bounded queue from D-Bus and platform threads to the GPUI thread. The GPUI

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Builds the plugin and writes dist/<id>-<version>.tar.gz, ready for
+# `askoala plugin install`.
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+id=$(sed -n 's/^id = "\(.*\)"/\1/p' plugin.toml)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' plugin.toml)
+entrypoint=$(sed -n 's/^entrypoint = "\(.*\)"/\1/p' plugin.toml)
+
+cargo build --release
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+root="$stage/$id"
+install -D -m 0644 plugin.toml "$root/plugin.toml"
+install -D -m 0755 "target/release/$(basename -- "$entrypoint")" "$root/$entrypoint"
+mkdir -p dist
+tar -C "$stage" --owner=0 --group=0 -czf "dist/$id-$version.tar.gz" "$id"
+echo "dist/$id-$version.tar.gz"

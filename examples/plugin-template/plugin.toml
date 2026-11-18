@@ -1,0 +1,11 @@
+manifest_version = 1
+id = "word-count"
+name = "Word Count"
+description = "Counts words and characters of the typed text"
+version = "0.1.0"
+protocol = 1
+entrypoint = "bin/askoala-word-count"
+argument_mode = "required"
+aliases = ["wc"]
+icon = "W"
+capabilities = ["storage"]

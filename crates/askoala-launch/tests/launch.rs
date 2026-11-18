@@ -208,3 +208,25 @@ fn open_and_new_window_go_through_the_shell_activator() {
     // Opening counts as use, so the app now leads the empty query.
     assert_eq!(query(&provider, "")[0], "Terminal");
 }
+
+#[test]
+fn replaced_commands_show_up_without_a_file_change() {
+    let root = tempfile::tempdir().unwrap();
+    let command = |id: &str, name: &str| CommandInfo {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        ..CommandInfo::default()
+    };
+    let provider = LaunchProvider::new(
+        LaunchConfig {
+            application_dirs: vec![root.path().join("applications")],
+            database: root.path().join("state.sqlite"),
+            watch: false,
+        },
+        vec![command("hello", "Hello")],
+    );
+    assert_eq!(query(&provider, "hello"), ["Hello"]);
+    provider.set_commands(vec![command("weather", "Weather")]);
+    wait_until(|| query(&provider, "weather") == ["Weather"]);
+    assert!(query(&provider, "hello").is_empty());
+}

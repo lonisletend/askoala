@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, RwLock,
-        mpsc::{self, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
     time::{Duration, Instant},
@@ -68,7 +68,9 @@ pub struct LaunchProvider {
 
 struct Shared {
     /// Commands offered next to applications (built-ins and plugins).
-    commands: Vec<CommandInfo>,
+    commands: RwLock<Vec<CommandInfo>>,
+    /// Wakes the index thread for a rebuild.
+    rebuild: Mutex<Sender<()>>,
     config: LaunchConfig,
     icons: IconResolver,
     usage: Usage,
@@ -89,10 +91,12 @@ impl LaunchProvider {
             .iter()
             .filter_map(|dir| dir.parent().map(Path::to_owned))
             .collect();
+        let (rebuild, requests) = mpsc::channel();
         let shared = Arc::new(Shared {
             icons: IconResolver::from_env(&data_dirs),
             usage: Usage::open(&config.database),
-            commands,
+            commands: RwLock::new(commands),
+            rebuild: Mutex::new(rebuild),
             config,
             index: RwLock::default(),
             built: (Mutex::new(false), Condvar::new()),
@@ -101,7 +105,7 @@ impl LaunchProvider {
         let worker = Arc::clone(&shared);
         let spawned = thread::Builder::new()
             .name("askoala-launch-index".to_owned())
-            .spawn(move || worker.maintain());
+            .spawn(move || worker.maintain(&requests));
         if let Err(error) = spawned {
             warn!(%error, "cannot start the launch index thread; building inline");
             shared.rebuild();
@@ -117,6 +121,22 @@ impl LaunchProvider {
     pub fn with_activator(mut self, activator: Arc<dyn AppActivator>) -> Self {
         self.activator = Some(activator);
         self
+    }
+
+    /// Replaces the command entries, e.g. after plugins were installed or
+    /// disabled. The index is rebuilt in the background.
+    pub fn set_commands(&self, commands: Vec<CommandInfo>) {
+        if let Ok(mut current) = self.shared.commands.write() {
+            *current = commands;
+        }
+        let sent = self
+            .shared
+            .rebuild
+            .lock()
+            .is_ok_and(|sender| sender.send(()).is_ok());
+        if !sent {
+            self.shared.rebuild();
+        }
     }
 
     /// Number of indexed entries, once built.
@@ -137,13 +157,23 @@ impl Shared {
         let _ = ready.wait_timeout_while(guard, FIRST_BUILD_WAIT, |built| !*built);
     }
 
-    /// Builds the index, then keeps it current until the process exits.
-    fn maintain(&self) {
+    /// Builds the index, then keeps it current until the process exits:
+    /// on requests from [`LaunchProvider::set_commands`] and, when watching,
+    /// on file changes and periodically.
+    fn maintain(&self, receiver: &Receiver<()>) {
         self.rebuild();
         if !self.config.watch {
+            while receiver.recv().is_ok() {
+                while receiver.recv_timeout(WATCH_DEBOUNCE).is_ok() {}
+                self.rebuild();
+            }
             return;
         }
-        let (sender, receiver) = mpsc::channel();
+        let sender = self
+            .rebuild
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if event.is_ok_and(|event| !event.kind.is_access()) {
                 let _ = sender.send(());
@@ -175,7 +205,7 @@ impl Shared {
                 Ok(()) => {
                     // Debounce bursts such as package installs.
                     while receiver.recv_timeout(WATCH_DEBOUNCE).is_ok() {}
-                    info!("application directories changed; rebuilding index");
+                    info!("applications or commands changed; rebuilding index");
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => thread::sleep(timeout),
@@ -188,7 +218,12 @@ impl Shared {
     fn rebuild(&self) {
         let started = Instant::now();
         let apps = scan::scan(&self.config.application_dirs, &ScanContext::from_env());
-        let error = (apps.is_empty() && self.commands.is_empty())
+        let commands = self
+            .commands
+            .read()
+            .map(|commands| commands.clone())
+            .unwrap_or_default();
+        let error = (apps.is_empty() && commands.is_empty())
             .then(|| "No applications found in the XDG data directories".to_owned());
         let mut entries: Vec<Entry> = apps
             .into_iter()
@@ -210,7 +245,7 @@ impl Shared {
                 }
             })
             .collect();
-        entries.extend(self.commands.iter().map(|command| {
+        entries.extend(commands.iter().map(|command| {
             let mut terms = command.aliases.clone();
             terms.push(command.id.clone());
             Entry {
@@ -249,6 +284,19 @@ impl Shared {
     }
 }
 
+/// The launch command's entry, also listed by the plugin manager.
+#[must_use]
+pub fn command_info() -> CommandInfo {
+    CommandInfo {
+        id: COMMAND_ID.to_owned(),
+        name: "Search".to_owned(),
+        description: "Applications and commands".to_owned(),
+        aliases: Vec::new(),
+        argument_mode: ArgumentMode::Optional,
+        icon: Some(Icon::Glyph("⌕".to_owned())),
+    }
+}
+
 fn to_item(entry: &Entry) -> ListItem {
     let icon = entry
         .icon
@@ -283,14 +331,7 @@ fn to_item(entry: &Entry) -> ListItem {
 
 impl Provider for LaunchProvider {
     fn info(&self) -> CommandInfo {
-        CommandInfo {
-            id: COMMAND_ID.to_owned(),
-            name: "Search".to_owned(),
-            description: "Applications and commands".to_owned(),
-            aliases: Vec::new(),
-            argument_mode: ArgumentMode::Optional,
-            icon: Some(Icon::Glyph("⌕".to_owned())),
-        }
+        command_info()
     }
 
     fn query(&self, query: &str, cx: &QueryContext) {

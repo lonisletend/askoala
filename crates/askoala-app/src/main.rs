@@ -2,6 +2,7 @@ mod broker;
 mod cli;
 mod dbus;
 mod doctor;
+mod plugins;
 
 use std::{
     cell::RefCell,
@@ -14,14 +15,13 @@ use std::{
 use anyhow::{Context as _, Result};
 use askoala_core::{
     AppConfig, AppPaths, AppearanceMode, CommandRequest, Database, WindowStep, plan_window,
-    provider::{Provider, ProviderSet},
+    provider::ProviderSet,
 };
-use askoala_launch::{AppActivator, LaunchConfig, LaunchProvider};
+use askoala_launch::AppActivator;
 use askoala_platform_linux::{
     APP_LAUNCH_CAPABILITY, GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY,
     SUPERVISOR_ENV, WINDOW_STYLE_CAPABILITY, watch_extension,
 };
-use askoala_plugin_runtime::RuntimeConfig;
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
 use futures::StreamExt;
@@ -31,6 +31,7 @@ use tracing_subscriber::EnvFilter;
 
 use broker::{CommandBroker, CommandEnvelope, CommandResponse, DaemonEvent};
 use cli::{Cli, Operation};
+use plugins::Catalog;
 
 const EXIT_RUNTIME_ERROR: u8 = 10;
 const EXIT_REQUEST_REJECTED: u8 = 11;
@@ -39,8 +40,13 @@ const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
-    init_tracing();
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    init_tracing(if cli.is_daemon() {
+        "askoala=info"
+    } else {
+        "askoala=warn"
+    });
+    match run(cli) {
         Ok(code) => code,
         Err(error) => {
             error!(error = ?error, "askoala command failed");
@@ -54,6 +60,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.operation()? {
         Operation::Daemon => run_daemon(),
         Operation::Doctor => doctor::run().map(|()| ExitCode::SUCCESS),
+        Operation::Plugin(command) => plugins::run(command).map(|()| ExitCode::SUCCESS),
         Operation::Request(request) => {
             let response = dbus::send_request_with_activation(&request)?;
             if response.accepted {
@@ -91,9 +98,14 @@ fn run_daemon() -> Result<ExitCode> {
         supervised: std::env::var(SUPERVISOR_ENV).is_ok_and(|value| value == GNOME_SUPERVISOR),
     };
 
-    let providers = Arc::new(load_providers(&paths));
-
     let (broker, mut events) = CommandBroker::new();
+    let changed = broker.clone();
+    let catalog = Arc::new(Catalog::new(
+        &paths,
+        Arc::new(ShellActivator),
+        Arc::new(move || changed.notify(DaemonEvent::PluginsChanged)),
+    ));
+
     dbus::start_server(options.supervised, broker.clone())?;
     let watcher = broker.clone();
     watch_extension(move || watcher.notify(DaemonEvent::ExtensionAppeared));
@@ -101,7 +113,7 @@ fn run_daemon() -> Result<ExitCode> {
 
     Application::new().run(move |cx: &mut App| {
         askoala_ui::init(cx);
-        let daemon = Rc::new(RefCell::new(Daemon::new(options, providers)));
+        let daemon = Rc::new(RefCell::new(Daemon::new(options, catalog)));
         Daemon::attach_extension(&daemon, cx);
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
@@ -109,6 +121,7 @@ fn run_daemon() -> Result<ExitCode> {
                 let handled = cx.update(|cx| match event {
                     DaemonEvent::Command(command) => Daemon::handle(&daemon, command, cx),
                     DaemonEvent::ExtensionAppeared => Daemon::attach_extension(&daemon, cx),
+                    DaemonEvent::PluginsChanged => daemon.borrow_mut().reload_plugins(),
                 });
                 if handled.is_err() {
                     break;
@@ -135,8 +148,10 @@ struct Daemon {
     blurred: bool,
     /// Requests are deferred while the supervised daemon takes over.
     handing_off: bool,
-    /// Fake built-ins (until P4) plus discovered external plugins.
+    /// Built-in commands and enabled plugins; rebuilt when plugins change.
+    /// An open window keeps the set it was opened with.
     providers: Arc<ProviderSet>,
+    catalog: Arc<Catalog>,
 }
 
 struct OpenWindow {
@@ -155,15 +170,25 @@ enum CloseReason {
 }
 
 impl Daemon {
-    fn new(options: DaemonOptions, providers: Arc<ProviderSet>) -> Self {
+    fn new(options: DaemonOptions, catalog: Arc<Catalog>) -> Self {
         Self {
             options,
             window: None,
             saved_query: None,
             blurred: false,
             handing_off: false,
-            providers,
+            providers: catalog.provider_set(),
+            catalog,
         }
+    }
+
+    fn reload_plugins(&mut self) {
+        self.catalog.reload();
+        self.providers = self.catalog.provider_set();
+        info!(
+            commands = self.providers.registry().commands().len(),
+            "plugins reloaded"
+        );
     }
 
     fn handle(daemon: &SharedDaemon, command: CommandEnvelope, cx: &mut App) {
@@ -313,36 +338,6 @@ impl Daemon {
     }
 }
 
-/// Built-in providers plus external plugins found on the search path.
-fn load_providers(paths: &AppPaths) -> ProviderSet {
-    let demos = askoala_fake_providers::providers();
-    let mut reserved: Vec<String> = demos.iter().map(|provider| provider.info().id).collect();
-    reserved.push(askoala_launch::COMMAND_ID.to_owned());
-
-    let config = RuntimeConfig {
-        host_version: env!("CARGO_PKG_VERSION").to_owned(),
-        data_dir: paths.data_dir.clone(),
-    };
-    let (plugins, discovery) = askoala_plugin_runtime::load_plugins(&config, &reserved);
-    for (dir, problem) in &discovery.problems {
-        warn!(dir = %dir.display(), problem, "skipping plugin");
-    }
-    for plugin in &discovery.plugins {
-        info!(id = %plugin.manifest.id, dir = %plugin.dir.display(), "found plugin");
-    }
-
-    let mut commands: Vec<Arc<dyn Provider>> = demos;
-    commands.extend(plugins);
-    let launch = LaunchProvider::new(
-        LaunchConfig::from_env(paths.database_file()),
-        commands.iter().map(|provider| provider.info()).collect(),
-    )
-    .with_activator(Arc::new(ShellActivator));
-    let mut providers: Vec<Arc<dyn Provider>> = vec![Arc::new(launch)];
-    providers.extend(commands);
-    ProviderSet::new(askoala_launch::COMMAND_ID, providers)
-}
-
 /// Opens apps through the GNOME extension when it offers `app-launch-v1`.
 struct ShellActivator;
 
@@ -379,9 +374,10 @@ fn configure_windows(extension: &GnomeExtension, mode: AppearanceMode) -> bool {
     }
 }
 
-fn init_tracing() {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("askoala=info"));
+/// `RUST_LOG` overrides `default`; client commands only log warnings so
+/// their own output stays readable.
+fn init_tracing(default: &str) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)

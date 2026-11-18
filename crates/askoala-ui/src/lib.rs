@@ -1,4 +1,7 @@
+mod shortcuts;
 mod text_input;
+
+pub use shortcuts::{COMMAND_ID as SHORTCUTS_COMMAND_ID, ShortcutsProvider};
 
 use std::{
     sync::{
@@ -17,14 +20,14 @@ use askoala_core::{
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    Hsla, KeyBinding, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    Hsla, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowHandle, WindowKind, WindowOptions, actions, div, hsla, img, prelude::*, px, size,
     uniform_list,
 };
 use tracing::warn;
 
-use text_input::{InputChanged, TextInput};
+use text_input::{BackspaceOnEmpty, InputChanged, TextInput};
 
 pub const APP_ID: &str = "com.lonestack.askoala";
 /// Fixed size: a Wayland client that resizes triggers a new configure and the
@@ -80,6 +83,7 @@ actions!(
         ToggleActions,
         EnterCommand,
         Refresh,
+        ShowShortcuts,
     ]
 );
 
@@ -137,15 +141,25 @@ impl LauncherView {
     #[must_use]
     pub fn new(options: &LauncherOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new(ROOT_PLACEHOLDER, cx));
-        let mut subscriptions = vec![cx.subscribe_in(
-            &input,
-            window,
-            |view, input, _: &InputChanged, _window, cx| {
-                let text = input.read(cx).text();
-                let effect = view.session.set_input(&text);
-                view.perform(effect, cx);
-            },
-        )];
+        let mut subscriptions = vec![
+            cx.subscribe_in(
+                &input,
+                window,
+                |view, input, _: &InputChanged, _window, cx| {
+                    let text = input.read(cx).text();
+                    let effect = view.session.set_input(&text);
+                    view.perform(effect, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &input,
+                window,
+                |view, _input, _: &BackspaceOnEmpty, _window, cx| {
+                    let effect = view.session.leave_command();
+                    view.perform(effect, cx);
+                },
+            ),
+        ];
         if options.hide_on_focus_loss {
             subscriptions.push(cx.observe_window_activation(window, |view, window, cx| {
                 // Only a window that was focused can lose focus; this ignores
@@ -291,6 +305,10 @@ impl LauncherView {
                 let effect = self.session.refresh();
                 self.perform(effect, cx);
             }
+            ActionOutcome::ClearArguments => {
+                let effect = self.session.clear_arguments();
+                self.perform(effect, cx);
+            }
         }
     }
 
@@ -381,6 +399,11 @@ impl LauncherView {
 
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         let effect = self.session.refresh();
+        self.perform(effect, cx);
+    }
+
+    fn show_shortcuts(&mut self, _: &ShowShortcuts, _: &mut Window, cx: &mut Context<Self>) {
+        let effect = self.session.enter_command(shortcuts::COMMAND_ID, "");
         self.perform(effect, cx);
     }
 
@@ -622,6 +645,7 @@ impl LauncherView {
             )
             .children(primary.map(|title| div().flex_none().child(format!("{title}  ↵"))))
             .when(has_actions, |div| div.child("Actions  Ctrl+K"))
+            .when(!has_actions, |div| div.child("Shortcuts  Ctrl+/"))
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -798,6 +822,7 @@ impl Render for LauncherView {
             .on_action(cx.listener(Self::toggle_actions))
             .on_action(cx.listener(Self::enter_command))
             .on_action(cx.listener(Self::refresh))
+            .on_action(cx.listener(Self::show_shortcuts))
             .size_full()
             .text_color(theme::text())
             .child(
@@ -820,23 +845,30 @@ impl Render for LauncherView {
     }
 }
 
+shortcuts::keymap!(LAUNCHER_SHORTCUTS, launcher_bindings, "AskoalaLauncher", {
+    "Launcher" => "Run the primary action": Confirm => ["enter"];
+    "Launcher" => "Open the action panel": ToggleActions => ["ctrl-k"];
+    "Launcher" => "Enter the selected command": EnterCommand => ["tab"];
+    "Launcher" => "Back: close panel, leave command, hide": Dismiss => ["escape"];
+    "Launcher" => "Refresh the current command": Refresh => ["ctrl-r"];
+    "Launcher" => "Show keyboard shortcuts": ShowShortcuts => ["ctrl-/"];
+    "Navigation" => "Next item": SelectNext => ["down", "ctrl-n"];
+    "Navigation" => "Previous item": SelectPrevious => ["up", "ctrl-p"];
+    "Navigation" => "Next page": PageDown => ["pagedown"];
+    "Navigation" => "Previous page": PageUp => ["pageup"];
+});
+
+/// Shown in the shortcut list only; Backspace itself is a text binding.
+pub(crate) static LEAVE_COMMAND: shortcuts::Shortcut = shortcuts::Shortcut {
+    group: "Launcher",
+    title: "Leave the command (empty input)",
+    keys: &["backspace"],
+};
+
 /// Registers UI key bindings; call once before opening the launcher window.
 pub fn init(cx: &mut App) {
     text_input::bind_keys(cx);
-    let context = Some("AskoalaLauncher");
-    cx.bind_keys([
-        KeyBinding::new("escape", Dismiss, context),
-        KeyBinding::new("down", SelectNext, context),
-        KeyBinding::new("ctrl-n", SelectNext, context),
-        KeyBinding::new("up", SelectPrevious, context),
-        KeyBinding::new("ctrl-p", SelectPrevious, context),
-        KeyBinding::new("pagedown", PageDown, context),
-        KeyBinding::new("pageup", PageUp, context),
-        KeyBinding::new("enter", Confirm, context),
-        KeyBinding::new("ctrl-k", ToggleActions, context),
-        KeyBinding::new("tab", EnterCommand, context),
-        KeyBinding::new("ctrl-r", Refresh, context),
-    ]);
+    cx.bind_keys(launcher_bindings());
 }
 
 /// Opens a new launcher window with `request` applied and the input focused.

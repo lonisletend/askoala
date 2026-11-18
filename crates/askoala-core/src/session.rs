@@ -160,6 +160,19 @@ impl Session {
         self.query()
     }
 
+    /// Clears the argument but stays in the command: a locked command keeps
+    /// its lock, a typed alias (`plugin /path`) keeps `plugin `.
+    pub fn clear_arguments(&mut self) -> Effect {
+        if self.locked.is_some() {
+            self.input.clear();
+        } else {
+            let args = self.registry.route(&self.input).args.len();
+            let keep = self.input.len() - args;
+            self.input.truncate(keep);
+        }
+        self.query()
+    }
+
     /// Applies a provider update. Returns false for stale updates.
     pub fn apply(&mut self, update: ViewUpdate) -> bool {
         if update.query_id != self.query_id {
@@ -250,6 +263,16 @@ impl Session {
         }
         self.locked = (id != self.registry.root()).then(|| id.to_owned());
         args.clone_into(&mut self.input);
+        self.query()
+    }
+
+    /// Backspace on an empty input: back from an entered command to the
+    /// root search. Does nothing at the root.
+    pub fn leave_command(&mut self) -> Effect {
+        if self.locked.take().is_none() {
+            return Effect::None;
+        }
+        self.input.clear();
         self.query()
     }
 
@@ -524,5 +547,40 @@ mod tests {
         let mut session = session();
         assert_eq!(session.apply_request(Some("missing"), None), Effect::None);
         assert!(session.locked_command().is_none());
+    }
+
+    #[test]
+    fn clearing_arguments_keeps_the_command() {
+        let mut session = session();
+        session.set_input("clip /tmp/pkg.tar.gz");
+        assert!(matches!(
+            session.clear_arguments(),
+            Effect::Query { ref command, ref args, .. } if command == "clip-stack" && args.is_empty()
+        ));
+        assert_eq!(session.input(), "clip ");
+
+        session.enter_command("clip-stack", "/tmp/pkg");
+        session.clear_arguments();
+        assert_eq!(session.input(), "");
+        assert_eq!(session.locked_command().unwrap().id, "clip-stack");
+
+        session.escape();
+        session.set_input("firefox");
+        session.clear_arguments();
+        assert_eq!(session.input(), "", "root search clears entirely");
+    }
+
+    #[test]
+    fn backspace_on_empty_input_leaves_the_command() {
+        let mut session = session();
+        assert_eq!(session.leave_command(), Effect::None, "root stays");
+        session.enter_command("echo", "");
+        assert!(session.needs_argument());
+        assert!(matches!(
+            session.leave_command(),
+            Effect::Query { ref command, .. } if command == "launch"
+        ));
+        assert!(session.locked_command().is_none());
+        assert!(!session.needs_argument());
     }
 }

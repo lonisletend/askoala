@@ -50,8 +50,39 @@ actions!(
         Paste,
         Cut,
         Copy,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectToStart,
+        SelectToEnd,
+        DeleteToStart,
+        DeleteToEnd,
+        DeleteWordLeft,
+        DeleteWordRight,
     ]
 );
+
+/// Start of the word before `offset`, skipping spaces and punctuation, as
+/// readline's `backward-word`. CJK ideographs count as one word each.
+fn previous_word_start(text: &str, offset: usize) -> usize {
+    text.split_word_bound_indices()
+        .rev()
+        .find(|(start, word)| *start < offset && is_word(word))
+        .map_or(0, |(start, _)| start)
+}
+
+/// End of the word after `offset`, as readline's `forward-word`.
+fn next_word_end(text: &str, offset: usize) -> usize {
+    text.split_word_bound_indices()
+        .map(|(start, word)| (start + word.len(), word))
+        .find(|(end, word)| *end > offset && is_word(word))
+        .map_or(text.len(), |(end, _)| end)
+}
+
+fn is_word(segment: &str) -> bool {
+    segment.chars().any(char::is_alphanumeric)
+}
 
 /// Committed text changed. IME composition (marked text) does not emit it, so
 /// queries run on the converted text rather than on pinyin.
@@ -59,6 +90,12 @@ actions!(
 pub struct InputChanged;
 
 impl EventEmitter<InputChanged> for TextInput {}
+
+/// Backspace on an empty input, which leaves the entered command.
+#[derive(Clone, Copy, Debug)]
+pub struct BackspaceOnEmpty;
+
+impl EventEmitter<BackspaceOnEmpty> for TextInput {}
 
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -151,6 +188,10 @@ impl TextInput {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() && self.marked_range.is_none() {
+            cx.emit(BackspaceOnEmpty);
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx);
         }
@@ -162,6 +203,72 @@ impl TextInput {
             self.select_to(self.next_boundary(self.cursor_offset()), cx);
         }
         self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(previous_word_start(&self.content, self.cursor_offset()), cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(next_word_end(&self.content, self.cursor_offset()), cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(previous_word_start(&self.content, self.cursor_offset()), cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(next_word_end(&self.content, self.cursor_offset()), cx);
+    }
+
+    fn select_to_start(&mut self, _: &SelectToStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, cx);
+    }
+
+    fn select_to_end(&mut self, _: &SelectToEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), cx);
+    }
+
+    /// Deletes the selection if there is one, else from the cursor to `to`.
+    fn delete_to(&mut self, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.select_to(to, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_to_start(&mut self, _: &DeleteToStart, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(0, window, cx);
+    }
+
+    fn delete_to_end(&mut self, _: &DeleteToEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.content.len(), window, cx);
+    }
+
+    fn delete_word_left(
+        &mut self,
+        _: &DeleteWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_to(
+            previous_word_start(&self.content, self.cursor_offset()),
+            window,
+            cx,
+        );
+    }
+
+    fn delete_word_right(
+        &mut self,
+        _: &DeleteWordRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_to(
+            next_word_end(&self.content, self.cursor_offset()),
+            window,
+            cx,
+        );
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -563,6 +670,16 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::select_to_start))
+            .on_action(cx.listener(Self::select_to_end))
+            .on_action(cx.listener(Self::delete_to_start))
+            .on_action(cx.listener(Self::delete_to_end))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
             .line_height(px(34.0))
@@ -571,28 +688,63 @@ impl Render for TextInput {
     }
 }
 
-pub fn bind_keys(cx: &mut App) {
-    use gpui::KeyBinding;
+crate::shortcuts::keymap!(TEXT_SHORTCUTS, text_bindings, "AskoalaTextInput", {
+    "Editing" => "Delete to line start": DeleteToStart => ["ctrl-u"];
+    "Editing" => "Delete to line end": DeleteToEnd => ["ctrl-shift-delete"];
+    "Editing" => "Delete previous word": DeleteWordLeft => ["ctrl-w", "ctrl-backspace", "alt-backspace"];
+    "Editing" => "Delete next word": DeleteWordRight => ["ctrl-delete", "alt-d"];
+    "Editing" => "Delete previous character": Backspace => ["backspace", "shift-backspace", "ctrl-h"];
+    "Editing" => "Delete next character": Delete => ["delete", "ctrl-d"];
+    "Editing" => "Select all": SelectAll => ["ctrl-a"];
+    "Editing" => "Copy": Copy => ["ctrl-c"];
+    "Editing" => "Cut": Cut => ["ctrl-x"];
+    "Editing" => "Paste": Paste => ["ctrl-v", "shift-insert"];
+    "Cursor" => "Previous character": Left => ["left", "ctrl-b"];
+    "Cursor" => "Next character": Right => ["right", "ctrl-f"];
+    "Cursor" => "Previous word": WordLeft => ["ctrl-left", "alt-b"];
+    "Cursor" => "Next word": WordRight => ["ctrl-right", "alt-f"];
+    "Cursor" => "Line start": Home => ["home"];
+    "Cursor" => "Line end": End => ["end", "ctrl-e"];
+    "Selection" => "Extend by character": SelectLeft => ["shift-left"];
+    "Selection" => "Extend by character forward": SelectRight => ["shift-right"];
+    "Selection" => "Extend by word": SelectWordLeft => ["ctrl-shift-left"];
+    "Selection" => "Extend by word forward": SelectWordRight => ["ctrl-shift-right"];
+    "Selection" => "Extend to line start": SelectToStart => ["shift-home"];
+    "Selection" => "Extend to line end": SelectToEnd => ["shift-end"];
+});
 
-    cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some("AskoalaTextInput")),
-        KeyBinding::new("delete", Delete, Some("AskoalaTextInput")),
-        KeyBinding::new("left", Left, Some("AskoalaTextInput")),
-        KeyBinding::new("right", Right, Some("AskoalaTextInput")),
-        KeyBinding::new("shift-left", SelectLeft, Some("AskoalaTextInput")),
-        KeyBinding::new("shift-right", SelectRight, Some("AskoalaTextInput")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("AskoalaTextInput")),
-        KeyBinding::new("ctrl-v", Paste, Some("AskoalaTextInput")),
-        KeyBinding::new("ctrl-c", Copy, Some("AskoalaTextInput")),
-        KeyBinding::new("ctrl-x", Cut, Some("AskoalaTextInput")),
-        KeyBinding::new("home", Home, Some("AskoalaTextInput")),
-        KeyBinding::new("end", End, Some("AskoalaTextInput")),
-    ]);
+/// Common GTK and readline/Emacs keys. `ctrl-a` stays select-all and
+/// `ctrl-k` opens the action panel, so line start is `home` and there is no
+/// kill-to-end on `ctrl-k`; `ctrl-n`/`ctrl-p` move through the list.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(text_bindings());
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{offset_from_utf16, offset_to_utf16};
+    use super::{next_word_end, offset_from_utf16, offset_to_utf16, previous_word_start};
+
+    #[test]
+    fn word_motion_skips_separators_like_readline() {
+        let text = "plugin ~/dist/word-count.tar.gz";
+        let end = text.len();
+        // Unicode word rules keep `count.tar.gz` together.
+        assert_eq!(previous_word_start(text, end), text.find("count").unwrap());
+        assert_eq!(previous_word_start(text, 7), 0);
+        assert_eq!(previous_word_start(text, 0), 0);
+        assert_eq!(next_word_end(text, 0), 6);
+        assert_eq!(next_word_end(text, 6), text.find("dist").unwrap() + 4);
+        assert_eq!(next_word_end(text, end), end);
+        let mixed = "打开 firefox";
+        assert_eq!(
+            previous_word_start(mixed, mixed.len()),
+            mixed.find('f').unwrap()
+        );
+        assert_eq!(
+            previous_word_start(mixed, mixed.find(' ').unwrap()),
+            "打".len()
+        );
+    }
 
     #[test]
     fn converts_between_utf8_and_utf16_offsets() {

@@ -15,7 +15,7 @@ use zbus::{
     names::{BusName, OwnedUniqueName},
 };
 
-use crate::broker::{CommandBroker, CommandResponse};
+use crate::broker::{CommandBroker, CommandResponse, DaemonEvent};
 
 pub(crate) const APP_BUS_NAME: &str = "com.lonestack.askoala.App";
 pub(crate) const APP_OBJECT_PATH: &str = "/com/lonestack/askoala/App";
@@ -49,6 +49,11 @@ impl AppInterface {
 
     fn invoke(&self, plugin: &str, query: &str) -> fdo::Result<(bool, String, String)> {
         self.dispatch(CommandRequest::invoke(plugin.to_owned(), optional(query)))
+    }
+
+    /// Rediscovers plugins after the CLI changed them.
+    fn reload_plugins(&self) {
+        self.broker.notify(DaemonEvent::PluginsChanged);
     }
 }
 
@@ -212,6 +217,26 @@ fn send_request(request: &CommandRequest) -> Result<(CommandResponse, Option<Own
         },
         replier,
     ))
+}
+
+/// Asks a running daemon to reload plugins; never starts one. Returns
+/// whether a daemon was told.
+pub(crate) fn reload_plugins() -> Result<bool> {
+    let connection = Connection::session().context("failed to connect to the session bus")?;
+    let bus = DBusProxy::new(&connection).context("failed to create D-Bus proxy")?;
+    let name = BusName::try_from(APP_BUS_NAME).context("invalid bus name")?;
+    if !bus
+        .name_has_owner(name)
+        .context("failed to look up the daemon")?
+    {
+        return Ok(false);
+    }
+    let proxy = Proxy::new(&connection, APP_BUS_NAME, APP_OBJECT_PATH, APP_INTERFACE)
+        .context("failed to create application D-Bus proxy")?;
+    proxy
+        .call_method("ReloadPlugins", &())
+        .context("daemon did not reload plugins")?;
+    Ok(true)
 }
 
 fn spawn_daemon() -> Result<()> {

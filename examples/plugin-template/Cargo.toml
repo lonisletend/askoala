@@ -1,0 +1,20 @@
+# Template for a third-party Askoala plugin. Copy this directory into its own
+# repository; it is not a member of the Askoala workspace.
+[package]
+name = "askoala-word-count"
+description = "Counts words and characters of the typed text"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Outside the Askoala repository, depend on the SDK by git instead:
+# askoala-plugin-sdk = { git = "https://github.com/lonisletend/askoala" }
+askoala-plugin-sdk = { path = "../../crates/askoala-plugin-sdk" }
+serde_json = "1"
+
+[profile.release]
+strip = true
+
+[workspace]

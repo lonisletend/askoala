@@ -27,6 +27,12 @@ struct Fixture {
 
 /// A plugin directory whose entrypoint runs the mock in `mode`.
 fn fixture(mode: &str, capabilities: &[&str]) -> Fixture {
+    fixture_with_grants(mode, capabilities, capabilities)
+}
+
+/// `declared` goes into the manifest; `granted` is what the user allowed.
+fn fixture_with_grants(mode: &str, declared: &[&str], granted: &[&str]) -> Fixture {
+    let capabilities = declared;
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("bin")).unwrap();
     let script = dir.path().join("bin/mock");
@@ -54,7 +60,15 @@ fn fixture(mode: &str, capabilities: &[&str]) -> Fixture {
         data_dir: dir.path().join("data"),
     };
     Fixture {
-        plugin: ExternalPlugin::new(dir.path().to_owned(), manifest, &config),
+        plugin: ExternalPlugin::new(
+            dir.path().to_owned(),
+            manifest,
+            &granted
+                .iter()
+                .map(|&capability| capability.to_owned())
+                .collect::<Vec<_>>(),
+            &config,
+        ),
         dir,
         latest: Arc::new(AtomicU64::new(0)),
         updates: Arc::default(),
@@ -156,6 +170,38 @@ fn undeclared_storage_is_denied() {
         titles(&fx.wait(1)),
         ["error -32001", "error -32001", "error -32001"]
     );
+}
+
+#[test]
+fn declared_but_revoked_storage_is_denied() {
+    let fx = fixture_with_grants("host_calls", &["storage"], &[]);
+    fx.query(1, "value");
+    assert_eq!(
+        titles(&fx.wait(1)),
+        ["error -32001", "error -32001", "error -32001"]
+    );
+}
+
+#[test]
+fn restart_skips_backoff_and_retire_stops_for_good() {
+    let fx = fixture("crash_on_query", &[]);
+    fx.query(1, "x");
+    assert!(error(&fx.wait(1)).contains("exited"));
+    let health = fx.plugin.health();
+    assert_eq!(health.recent_crashes, 1);
+    assert!(health.errors[0].1.contains("exited"), "{health:?}");
+
+    fx.plugin.restart();
+    assert_eq!(fx.plugin.health().recent_crashes, 0);
+    let started = Instant::now();
+    fx.query(2, "x");
+    assert!(error(&fx.wait(2)).contains("exited"));
+    assert!(started.elapsed() < Duration::from_millis(900), "no backoff");
+
+    fx.plugin.retire();
+    fx.query(3, "x");
+    assert!(error(&fx.wait(3)).contains("disabled or removed"));
+    assert_eq!(fx.plugin.pid(), None);
 }
 
 #[test]

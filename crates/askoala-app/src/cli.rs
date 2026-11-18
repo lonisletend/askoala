@@ -2,6 +2,8 @@ use anyhow::{Result, bail};
 use askoala_core::CommandRequest;
 use clap::{Parser, Subcommand};
 
+use crate::plugins::PluginCommand;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "askoala",
@@ -31,20 +33,30 @@ pub(crate) struct Cli {
     command: Option<Command>,
 }
 
-#[derive(Clone, Copy, Debug, Subcommand)]
+#[derive(Clone, Debug, Subcommand)]
 enum Command {
     Daemon,
     Doctor,
+    /// Install and manage plugins.
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Operation {
     Daemon,
     Doctor,
+    Plugin(PluginCommand),
     Request(CommandRequest),
 }
 
 impl Cli {
+    pub fn is_daemon(&self) -> bool {
+        matches!(self.command, Some(Command::Daemon))
+    }
+
     pub fn operation(self) -> Result<Operation> {
         if let Some(command) = self.command {
             if self.toggle
@@ -54,11 +66,12 @@ impl Cli {
                 || self.plugin.is_some()
                 || self.query.is_some()
             {
-                bail!("daemon and doctor subcommands cannot be combined with window arguments");
+                bail!("subcommands cannot be combined with window arguments");
             }
             return Ok(match command {
                 Command::Daemon => Operation::Daemon,
                 Command::Doctor => Operation::Doctor,
+                Command::Plugin { command } => Operation::Plugin(command),
             });
         }
 

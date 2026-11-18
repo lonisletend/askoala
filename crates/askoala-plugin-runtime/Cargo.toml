@@ -10,6 +10,10 @@ publish = false
 [dependencies]
 askoala-core = { path = "../askoala-core" }
 askoala-protocol = { path = "../askoala-protocol" }
+flate2 = "=1.1.9"
+rusqlite.workspace = true
+tar = { version = "=0.4.46", default-features = false }
+thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

@@ -4,6 +4,7 @@ members = [
     "crates/askoala-core",
     "crates/askoala-fake-providers",
     "crates/askoala-launch",
+    "crates/askoala-plugin-manager",
     "crates/askoala-platform-linux",
     "crates/askoala-plugin-runtime",
     "crates/askoala-plugin-sdk",
@@ -12,7 +13,7 @@ members = [
     "plugins/hello",
     "spikes/gpui-smoke",
 ]
-exclude = ["spikes/remap-spike", "vendor/gpui"]
+exclude = ["examples/plugin-template", "spikes/remap-spike", "vendor/gpui"]
 resolver = "2"
 
 [workspace.package]

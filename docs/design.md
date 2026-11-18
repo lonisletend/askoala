@@ -199,7 +199,19 @@ GPUI 0.2.2 在 Linux 上关闭最后一个窗口时停止事件循环。`vendor/
 - Ctrl+K 打开当前项的动作面板，面板内上下选择、Enter 执行。
 - Tab 进入选中项指向的命令。
 - Escape 依次关闭动作面板、返回列表、退出命令回到 launch，最后隐藏窗口。
+- 已进入命令且输入为空时，Backspace 退出命令回到 launch 根搜索。
+- 内置 `shortcuts` 命令（别名 `keys`，或 Ctrl+/ 直接进入）列出全部按键，可按名称或
+  按键筛选；列表与实际绑定由同一张 `keymap!` 表生成，不会不一致。没有动作时页脚
+  提示 Ctrl+/。全局呼出键由 GNOME 设置绑定 `askoala --toggle`，也列在其中。
 - Ctrl+R 请求当前插件刷新。
+- 输入框编辑：GTK 与 readline 常用键。Ctrl+U 删到行首，Ctrl+Shift+Delete 删到
+  行尾，Ctrl+W/Ctrl+Backspace/Alt+Backspace 删前一个词，Ctrl+Delete/Alt+D 删后一
+  个词，Ctrl+←/→ 与 Alt+B/F 按词移动（加 Shift 选择），Ctrl+B/F 按字符移动，
+  Ctrl+E/End 到行尾，Home 到行首（Shift+Home/End 选择），Ctrl+H/Ctrl+D 删字符，
+  Shift+Insert 粘贴。词按 Unicode 分词，汉字逐字成词。Ctrl+A 仍是全选、Ctrl+K
+  仍是动作面板、Ctrl+N/P 仍是列表上下，因此不提供 Emacs 的同名行为。
+- 动作可返回“清空参数”：保留当前命令、清空其参数并重新查询（如从路径安装插件
+  后回到插件列表）。
 - 插件切换后输入参数是否保留由路由规则和插件 manifest 共同决定。
 
 ## 6. 插件系统
@@ -242,7 +254,14 @@ capabilities = ["storage"]
 
 搜索顺序（先找到的 `id` 生效）：`ASKOALA_PLUGIN_PATH`（冒号分隔，开发用）、
 `$XDG_DATA_HOME/askoala/plugins/<id>/`、`$XDG_DATA_DIRS/*/askoala/plugins/<id>/`。
-带版本子目录的安装布局和原子升级由 P5 插件管理实现。
+以 `.` 开头的目录不参与发现。
+
+安装布局（P5）：Askoala 只安装到 `$XDG_DATA_HOME/askoala/plugins`。安装包是插件
+目录或其 `.tar.gz`（可带一层顶级目录），先解到同目录的 `.staging-*`，校验后移入
+`.store/<id>-<version>-<n>`，`<id>` 是指向它的符号链接，用一次 `rename` 替换，
+并发发现只会看到旧版或新版；旧版本随后删除，中断留下的残留在下次启动时清理。
+包内只允许普通文件和目录，最多 10 000 个文件、256 MiB；拒绝绝对路径、`..`、
+符号/硬链接和设备文件；文件权限归一为 0644/0755（去掉 setuid）。
 
 ### 6.3 通信协议
 
@@ -276,7 +295,7 @@ host call 只允许 manifest 声明过的能力，否则返回错误码 `-32001`
 
 - `ListView`：item ID、图标、标题、副标题、匹配片段、状态和 actions。
 - `DetailView`：标题、元数据、纯文本或受限 Markdown、预览和 actions。
-- `PanelView`：推迟到 P5，由插件管理器的实际需要决定形态。
+- `PanelView`：P5 插件管理器用列表加明细栏已能满足，暂不引入。
 - `RenderState`：loading、ready、empty、error、stale。
 - `RefreshPolicy`：manual、interval、source-change。
 
@@ -369,8 +388,27 @@ GNOME 完整后端流程：
 
 ### 8.3 plugin
 
-展示插件 ID、版本、来源、状态、权限、运行健康度和快捷键命令，并支持安装、
-卸载、启用、禁用和重启。内置插件不可卸载，只能重置。
+内置 `plugin` 命令（别名 `plugins`）以列表加明细栏展示插件 ID、版本、来源
+（user/system/development/built-in）、状态（运行/已启用/崩溃/熔断/禁用）、
+进程、最近崩溃与最近 5 条错误、申请与已授予的能力、快捷键命令和 journal 查询
+命令；动作包括启用、禁用、重启（清除退避与熔断）、逐项授予/撤销能力、复制
+快捷键命令、复制日志命令、卸载（保留数据）和卸载并删除数据。动作结果显示在
+列表首行。
+
+- 安装：在命令中输入路径（`/`、`~/`、`./` 开头）出现安装/升级/重装条目，明细
+  列出将授予的能力，回车即同意；CLI 为 `askoala plugin install <包> [--yes]`，
+  对尚未授予的能力逐次询问。升级保留启用状态和已有授权。
+- 管理 CLI：`askoala plugin list|enable|disable|uninstall [--purge]`，完成后经
+  D-Bus `ReloadPlugins` 通知运行中的 daemon（不会因此启动 daemon）。
+- 状态：`plugin_state` 表（id、enabled、granted）。未经 Askoala 安装而被发现的
+  插件（系统包、手工复制、开发路径）首次发现时按 manifest 授权。
+- 权限变化会替换插件实例：旧进程立即结束，下次查询以新授权启动；host call 按
+  已授予能力判断，未授予返回 `-32001`。
+- 保护：内置命令（launch、plugin、演示命令）只读，不可禁用或卸载；system 与
+  development 来源的插件只能禁用，卸载只作用于用户目录，指向用户目录外的
+  符号链接只解除链接。
+- 已打开的窗口保留打开时的命令集合；插件变化后新窗口生效，被禁用或卸载的插件
+  在旧窗口中报告“已禁用或已移除”。
 
 首版输出可供 GNOME 设置绑定的命令。自动写入 `gsettings` 放在后续阶段，且
 必须检测冲突、使用独立 custom-keybinding 路径，不能覆盖已有配置。

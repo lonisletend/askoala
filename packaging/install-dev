@@ -13,11 +13,12 @@ cargo build -p askoala-app -p askoala-hello
 install -d -m 0755 "$BIN_DIR" "$SYSTEMD_DIR" "$DBUS_DIR"
 install -m 0755 target/debug/askoala "$BIN_PATH"
 
-# Example external plugin (plugins/hello).
-readonly PLUGIN_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/askoala/plugins/hello"
-install -d -m 0755 "${PLUGIN_DIR}/bin"
-install -m 0644 plugins/hello/plugin.toml "${PLUGIN_DIR}/plugin.toml"
-install -m 0755 target/debug/askoala-hello "${PLUGIN_DIR}/bin/askoala-hello"
+# Example external plugin (plugins/hello), through the regular installer.
+readonly PACKAGE_DIR=$(mktemp -d)
+trap 'rm -rf -- "$PACKAGE_DIR"' EXIT
+install -D -m 0644 plugins/hello/plugin.toml "${PACKAGE_DIR}/plugin.toml"
+install -D -m 0755 target/debug/askoala-hello "${PACKAGE_DIR}/bin/askoala-hello"
+"$BIN_PATH" plugin install --yes "$PACKAGE_DIR"
 sed "s|/usr/bin/askoala|${BIN_PATH}|g" \
     packaging/systemd/askoala.service >"${SYSTEMD_DIR}/askoala.service"
 sed "s|/usr/bin/askoala|${BIN_PATH}|g" \
@@ -32,6 +33,11 @@ systemctl --user disable askoala.service 2>/dev/null || true
 
 printf 'Installed development binary: %s\n' "$BIN_PATH"
 printf 'Installed systemd unit: %s\n' "${SYSTEMD_DIR}/askoala.service"
-printf 'Installed example plugin: %s\n' "$PLUGIN_DIR"
+
+# A running daemon keeps the old binary; the GNOME extension (or the next
+# request, through D-Bus activation) starts the new one.
+if pkill -x -f "${BIN_PATH} daemon"; then
+    printf 'Stopped the running daemon so the new build takes over.\n'
+fi
 printf 'Installed D-Bus activation: %s\n' "${DBUS_DIR}/com.lonestack.askoala.App.service"
 printf 'With the GNOME extension enabled it starts the daemon; otherwise `askoala --toggle` activates it.\n'

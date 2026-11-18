@@ -134,14 +134,19 @@ fn daemon_owner() -> (String, String) {
 fn print_plugins(paths: &AppPaths) {
     let discovery = askoala_plugin_runtime::discover(
         &askoala_plugin_runtime::search_roots(&paths.data_dir),
-        &[askoala_launch::COMMAND_ID.to_owned()],
+        &[
+            askoala_launch::COMMAND_ID.to_owned(),
+            askoala_plugin_manager::COMMAND_ID.to_owned(),
+            askoala_ui::SHORTCUTS_COMMAND_ID.to_owned(),
+        ],
     );
     println!("plugins.count={}", discovery.plugins.len());
     for plugin in &discovery.plugins {
         println!(
-            "plugins.{}={} {}",
+            "plugins.{}={} {} {}",
             plugin.manifest.id,
             plugin.manifest.version,
+            plugin.source.label(),
             plugin.dir.display()
         );
     }
