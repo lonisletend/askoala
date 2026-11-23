@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Samples the running daemon for a long soak test without touching the
+# desktop: RSS, threads, open files, plugin processes and new warnings or
+# errors in the journal. One CSV line per interval.
+#
+#   packaging/bench/soak [hours] [interval_seconds]
+# Run detached:  systemd-run --user --unit=askoala-soak packaging/bench/soak 24
+set -euo pipefail
+
+readonly HOURS="${1:-24}"
+readonly INTERVAL="${2:-300}"
+readonly OUT="${ASKOALA_SOAK_OUT:-${XDG_STATE_HOME:-${HOME}/.local/state}/askoala/soak.csv}"
+readonly END=$(( $(date +%s) + HOURS * 3600 ))
+
+echo "time,pid,rss_kb,threads,fds,plugins,warnings,errors,restarts" >"$OUT"
+last_pid=""
+restarts=0
+since=$(date '+%Y-%m-%d %H:%M:%S')
+while [ "$(date +%s)" -lt "$END" ]; do
+    pid=$(pgrep -x -f "${HOME}/.local/bin/askoala daemon" | head -1 || true)
+    if [ -n "$pid" ]; then
+        [ -n "$last_pid" ] && [ "$pid" != "$last_pid" ] && restarts=$((restarts + 1))
+        last_pid=$pid
+        rss=$(awk '/^VmRSS/ { print $2 }' "/proc/$pid/status" 2>/dev/null || echo 0)
+        threads=$(awk '/^Threads/ { print $2 }' "/proc/$pid/status" 2>/dev/null || echo 0)
+        fds=$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+    else
+        rss=0 threads=0 fds=0
+    fi
+    plugins=$(systemctl --user list-units 'askoala-plugin-*' --no-legend --state=running 2>/dev/null | wc -l)
+    log=$(journalctl --user -t askoala --since "$since" --no-pager -o cat 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
+    warnings=$(grep -c " WARN " <<<"$log" || true)
+    errors=$(grep -c " ERROR " <<<"$log" || true)
+    echo "$(date -Iseconds),${pid:-none},$rss,$threads,$fds,$plugins,$warnings,$errors,$restarts" >>"$OUT"
+    sleep "$INTERVAL"
+done

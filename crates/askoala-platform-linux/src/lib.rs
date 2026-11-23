@@ -247,6 +247,46 @@ fn watch(on_appeared: &impl Fn()) -> Result<(), zbus::Error> {
     Ok(())
 }
 
+/// Calls `on_change` with GNOME's "High Contrast" setting now and whenever
+/// it changes. Uses `gsettings monitor`, so no GIO bindings are needed;
+/// without gsettings the setting is reported as off once.
+pub fn watch_high_contrast(on_change: impl Fn(bool) + Send + 'static) {
+    const SCHEMA: &str = "org.gnome.desktop.a11y.interface";
+    const KEY: &str = "high-contrast";
+    let result = thread::Builder::new()
+        .name("askoala-a11y-watch".to_owned())
+        .spawn(move || {
+            let current = std::process::Command::new("gsettings")
+                .args(["get", SCHEMA, KEY])
+                .output()
+                .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "true");
+            on_change(current);
+            let child = std::process::Command::new("gsettings")
+                .args(["monitor", SCHEMA, KEY])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let Ok(mut child) = child else {
+                return;
+            };
+            if let Some(stdout) = child.stdout.take() {
+                use std::io::BufRead as _;
+                // Lines look like "high-contrast: true".
+                for line in std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    on_change(line.trim_end().ends_with("true"));
+                }
+            }
+            let _ = child.wait();
+        });
+    if let Err(error) = result {
+        warn!(%error, "failed to start the accessibility settings watcher");
+    }
+}
+
 /// A copy reported by the extension. Secrets carry no text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardEvent {

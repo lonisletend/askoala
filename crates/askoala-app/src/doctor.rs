@@ -12,6 +12,75 @@ use zbus::{blocking::Connection, blocking::fdo::DBusProxy, names::BusName};
 use crate::dbus::APP_BUS_NAME;
 
 const EXTENSION_UUID: &str = "askoala@askoala.lonestack.com";
+/// Journal lines included in an export.
+const EXPORT_LOG_LINES: &str = "400";
+
+/// Writes `askoala doctor` output, the config file and recent daemon and
+/// extension logs to `path` (0600). Clipboard contents never appear: the
+/// history database is not included and logs do not contain copied text.
+///
+/// # Errors
+///
+/// Fails when the file cannot be written.
+pub(crate) fn export(path: &Path) -> Result<()> {
+    use std::{fmt::Write as _, io::Write as _, os::unix::fs::OpenOptionsExt};
+
+    let executable = env::current_exe().context("cannot locate the askoala executable")?;
+    let diagnostics = command_output_raw(&executable.to_string_lossy(), &["doctor"]);
+    let paths = AppPaths::discover().context("failed to initialize XDG paths")?;
+    let config = std::fs::read_to_string(paths.config_file())
+        .unwrap_or_else(|error| format!("(cannot read: {error})"));
+    let daemon_log = command_output_raw(
+        "journalctl",
+        &[
+            "--user",
+            "-t",
+            "askoala",
+            "-n",
+            EXPORT_LOG_LINES,
+            "--no-pager",
+            "-o",
+            "short-iso",
+        ],
+    );
+    let shell_log = command_output_raw(
+        "journalctl",
+        &[
+            "--user",
+            "_COMM=gnome-shell",
+            "--grep",
+            "(?i)askoala",
+            "-n",
+            "100",
+            "--no-pager",
+            "-o",
+            "short-iso",
+        ],
+    );
+    let mut report = String::new();
+    let _ = writeln!(report, "# Askoala diagnostic report\n");
+    let _ = writeln!(report, "askoala {}\n", env!("CARGO_PKG_VERSION"));
+    for (title, body) in [
+        ("askoala doctor", diagnostics),
+        ("config.toml", config),
+        ("daemon log (journalctl --user -t askoala)", daemon_log),
+        ("GNOME Shell log lines mentioning Askoala", shell_log),
+    ] {
+        let _ = writeln!(report, "## {title}\n\n```\n{}\n```\n", body.trim_end());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    file.write_all(report.as_bytes())
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    println!("Wrote {} ({} bytes)", path.display(), report.len());
+    println!("Review it before sharing: it contains paths and app names from your session.");
+    Ok(())
+}
 
 pub(crate) fn run() -> Result<()> {
     let paths = AppPaths::discover().context("failed to initialize XDG paths")?;
@@ -220,6 +289,18 @@ fn print_plugins(paths: &AppPaths, plugins: &askoala_core::PluginsConfig) {
 
 fn print_path(name: &str, path: &Path) {
     println!("xdg.{name}={}", path.display());
+}
+
+/// Combined stdout and stderr, or the reason the program could not run.
+fn command_output_raw(program: &str, arguments: &[&str]) -> String {
+    match Command::new(program).args(arguments).output() {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            text
+        }
+        Err(error) => format!("(cannot run {program}: {error})"),
+    }
 }
 
 fn command_line(program: &str, arguments: &[&str]) -> String {

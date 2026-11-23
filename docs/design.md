@@ -445,7 +445,7 @@ GNOME 完整后端流程：
 - 通过 `com.lonestack.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小
   D-Bus 接口。
 
-协议版本 2，扩展包版本 10：
+协议版本 2，扩展包版本 11：
 
 | 方法 | 签名 | capability |
 | --- | --- | --- |
@@ -462,6 +462,9 @@ GNOME 完整后端流程：
 
 调用方不能只依赖扩展包版本判断能力，必须同时检查协议版本和 capability。daemon
 监听扩展总线名的 owner 变化，扩展重新出现时重新配置并尝试移交给受监管 daemon。
+
+扩展声明 `session-modes = ["user", "unlock-dialog"]`：锁屏时 GNOME 不再停用它，
+受监管 daemon 因此不被结束；锁屏期间不转发剪贴板、不执行粘贴和应用启动。
 
 扩展使用 GNOME 私有 API，必须声明支持的 Shell 版本。GNOME Shell 会缓存扩展
 ES module；升级扩展后若无法热加载，安装流程必须明确提示重新登录。

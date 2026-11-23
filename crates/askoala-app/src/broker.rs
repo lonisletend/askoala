@@ -45,6 +45,8 @@ impl CommandResponse {
 
 pub(crate) struct CommandEnvelope {
     pub request: CommandRequest,
+    /// When the D-Bus call arrived, for latency logs.
+    pub received: std::time::Instant,
     response: SyncSender<CommandResponse>,
 }
 
@@ -102,6 +104,7 @@ impl CommandBroker {
         let (response_sender, response_receiver) = sync_channel(1);
         let event = DaemonEvent::Command(CommandEnvelope {
             request,
+            received: std::time::Instant::now(),
             response: response_sender,
         });
         self.sender

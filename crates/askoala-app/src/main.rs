@@ -61,7 +61,10 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.operation()? {
         Operation::Daemon => run_daemon(),
-        Operation::Doctor => doctor::run().map(|()| ExitCode::SUCCESS),
+        Operation::Doctor { export: None } => doctor::run().map(|()| ExitCode::SUCCESS),
+        Operation::Doctor { export: Some(path) } => {
+            doctor::export(&path).map(|()| ExitCode::SUCCESS)
+        }
         Operation::Plugin(command) => plugins::run(command).map(|()| ExitCode::SUCCESS),
         Operation::Request(request) => {
             let response = dbus::send_request_with_activation(&request)?;
@@ -130,6 +133,10 @@ fn run_daemon() -> Result<ExitCode> {
     dbus::start_server(options.supervised, broker.clone())?;
     let watcher = broker.clone();
     watch_extension(move || watcher.notify(DaemonEvent::ExtensionAppeared));
+    askoala_platform_linux::watch_high_contrast(|enabled| {
+        info!(enabled, "high contrast setting");
+        askoala_ui::set_high_contrast(enabled);
+    });
     info!(supervised = options.supervised, "daemon ready");
 
     Application::new().run(move |cx: &mut App| {
@@ -229,7 +236,13 @@ impl Daemon {
         let handle = daemon.borrow().window.as_ref().map(|window| window.handle);
         let response = match plan_window(command.request.action, handle.is_some()) {
             WindowStep::Open => match Self::open(daemon, &command.request, cx) {
-                Ok(()) => CommandResponse::accepted("visible"),
+                Ok(()) => {
+                    tracing::debug!(
+                        elapsed_us = command.received.elapsed().as_micros(),
+                        "launcher window opened"
+                    );
+                    CommandResponse::accepted("visible")
+                }
                 Err(error) => {
                     error!(error = ?error, "failed to open launcher window");
                     CommandResponse::rejected(format!("failed to open window: {error:#}"))

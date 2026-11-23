@@ -219,6 +219,8 @@ export default class AskoalaExtension extends Extension {
     // instead of a "is ready" notification. Returns "activated",
     // "launched", "new-window" or "not-found".
     LaunchApp(desktopId, newWindow) {
+        if (Main.sessionMode.isLocked)
+            return 'not-found';
         const app = Shell.AppSystem.get_default().lookup_app(desktopId);
         if (!app)
             return 'not-found';
@@ -290,6 +292,8 @@ export default class AskoalaExtension extends Extension {
     // before Askoala and presses Shift+Insert once it has focus. Returns
     // "scheduled", or "copied" when there is no window to paste into.
     Paste(text) {
+        if (Main.sessionMode.isLocked)
+            return 'copied';
         this._clipboard.set_text(St.ClipboardType.CLIPBOARD, text);
         this._clipboard.set_text(St.ClipboardType.PRIMARY, text);
         const target = this._previousWindow;
@@ -345,7 +349,9 @@ export default class AskoalaExtension extends Extension {
 
     _onClipboardChanged() {
         const watcher = this._clipboardWatcher;
-        if (!watcher)
+        // Staying enabled on the lock screen keeps the daemon alive; nothing
+        // copied there (e.g. into the password field) is recorded.
+        if (!watcher || Main.sessionMode.isLocked)
             return;
         const mimeTypes = this._selection.get_mimetypes(Meta.SelectionType.SELECTION_CLIPBOARD);
         const secret = mimeTypes.includes(SECRET_MIME_TYPE);

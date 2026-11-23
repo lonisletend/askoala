@@ -36,7 +36,12 @@ pub(crate) struct Cli {
 #[derive(Clone, Debug, Subcommand)]
 enum Command {
     Daemon,
-    Doctor,
+    /// Print diagnostics; `--export` writes a report for bug reports.
+    Doctor {
+        /// Write diagnostics, config and recent logs to this file.
+        #[arg(long, value_name = "FILE")]
+        export: Option<std::path::PathBuf>,
+    },
     /// Install and manage plugins.
     Plugin {
         #[command(subcommand)]
@@ -47,7 +52,7 @@ enum Command {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Operation {
     Daemon,
-    Doctor,
+    Doctor { export: Option<std::path::PathBuf> },
     Plugin(PluginCommand),
     Request(CommandRequest),
 }
@@ -70,7 +75,7 @@ impl Cli {
             }
             return Ok(match command {
                 Command::Daemon => Operation::Daemon,
-                Command::Doctor => Operation::Doctor,
+                Command::Doctor { export } => Operation::Doctor { export },
                 Command::Plugin { command } => Operation::Plugin(command),
             });
         }

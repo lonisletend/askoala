@@ -3,5 +3,6 @@
   "name": "Askoala GNOME Platform Bridge",
   "description": "Window and focus integration for Askoala on GNOME Wayland",
   "shell-version": ["48"],
-  "version": 10
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 11
 }

@@ -4,11 +4,13 @@ mod text_input;
 pub use shortcuts::{COMMAND_ID as SHORTCUTS_COMMAND_ID, ShortcutsProvider};
 
 use std::{
+    cell::Cell,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
+    time::Instant,
 };
 
 use askoala_core::{
@@ -25,7 +27,7 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions, actions, div, hsla, img, prelude::*, px, size,
     uniform_list,
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 use text_input::{BackspaceOnEmpty, InputChanged, TextInput};
 
@@ -45,29 +47,63 @@ const BLURRED_PANEL_ALPHA: f32 = 0.55;
 const TRANSLUCENT_PANEL_ALPHA: f32 = 0.88;
 const ROOT_PLACEHOLDER: &str = "Search applications and commands";
 
+/// GNOME "High Contrast" (`org.gnome.desktop.a11y.interface`), mirrored by
+/// the daemon; read on every frame so an open window follows the switch.
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
+
+pub fn set_high_contrast(enabled: bool) {
+    HIGH_CONTRAST.store(enabled, Ordering::Relaxed);
+}
+
 mod theme {
+    use std::sync::atomic::Ordering;
+
     use gpui::{Hsla, hsla};
 
+    fn high() -> bool {
+        super::HIGH_CONTRAST.load(Ordering::Relaxed)
+    }
+
     pub fn text() -> Hsla {
-        hsla(0.0, 0.0, 0.95, 1.0)
+        hsla(0.0, 0.0, if high() { 1.0 } else { 0.95 }, 1.0)
     }
     pub fn muted() -> Hsla {
-        hsla(0.0, 0.0, 0.64, 1.0)
+        hsla(0.0, 0.0, if high() { 0.86 } else { 0.64 }, 1.0)
     }
     pub fn accent() -> Hsla {
-        hsla(0.38, 0.60, 0.66, 1.0)
+        if high() {
+            hsla(0.15, 1.0, 0.62, 1.0)
+        } else {
+            hsla(0.38, 0.60, 0.66, 1.0)
+        }
     }
     pub fn danger() -> Hsla {
-        hsla(0.0, 0.70, 0.70, 1.0)
+        hsla(0.0, 0.70, if high() { 0.78 } else { 0.70 }, 1.0)
     }
     pub fn border() -> Hsla {
-        hsla(0.0, 0.0, 1.0, 0.12)
+        hsla(0.0, 0.0, 1.0, if high() { 0.55 } else { 0.12 })
+    }
+    pub fn frame() -> Hsla {
+        hsla(0.0, 0.0, 1.0, if high() { 0.85 } else { 0.16 })
     }
     pub fn selection() -> Hsla {
-        hsla(0.0, 0.0, 1.0, 0.10)
+        hsla(0.0, 0.0, 1.0, if high() { 0.30 } else { 0.10 })
     }
     pub fn overlay() -> Hsla {
-        hsla(0.60, 0.10, 0.14, 0.97)
+        hsla(
+            0.60,
+            0.10,
+            if high() { 0.04 } else { 0.14 },
+            if high() { 1.0 } else { 0.97 },
+        )
+    }
+    /// High contrast drops translucency entirely.
+    pub fn panel(alpha: f32) -> Hsla {
+        if high() {
+            hsla(0.0, 0.0, 0.0, 1.0)
+        } else {
+            hsla(0.58, 0.08, 0.10, alpha)
+        }
     }
 }
 
@@ -129,6 +165,11 @@ pub struct LauncherView {
     was_active: bool,
     /// Provider actions still running on background threads.
     running_actions: usize,
+    /// Newest query and when it started, for latency logs.
+    query_started: Cell<Option<(u64, Instant)>>,
+    /// When the view was created; the first frame logs the time since.
+    opened: Instant,
+    painted: bool,
     /// Focus was lost while an action ran. Opening an app takes focus before
     /// `invoke` returns, so the outcome decides how the window closes.
     focus_lost_during_action: bool,
@@ -182,8 +223,21 @@ impl LauncherView {
             while let Some(event) = receiver.next().await {
                 let applied = view.update(cx, |view, cx| match event {
                     Incoming::Update(update) => {
+                        let (query_id, done) = (update.query_id, update.status != Status::Loading);
                         if view.session.apply(update) {
                             cx.notify();
+                        }
+                        if done
+                            && let Some((started_id, started)) = view.query_started.get()
+                            && started_id == query_id
+                        {
+                            view.query_started.set(None);
+                            debug!(
+                                query_id,
+                                command = view.session.command().map(|info| info.id.as_str()),
+                                elapsed_us = started.elapsed().as_micros(),
+                                "query answered"
+                            );
                         }
                     }
                     Incoming::Outcome(outcome) => view.finish_action(outcome, cx),
@@ -211,6 +265,9 @@ impl LauncherView {
             },
             was_active: false,
             running_actions: 0,
+            query_started: Cell::new(None),
+            opened: Instant::now(),
+            painted: false,
             focus_lost_during_action: false,
             _subscriptions: subscriptions,
         }
@@ -317,6 +374,7 @@ impl LauncherView {
             warn!(command, "no provider registered for command");
             return;
         };
+        self.query_started.set(Some((query_id, Instant::now())));
         let events = self.events.clone();
         let cx = QueryContext::new(
             query_id,
@@ -807,6 +865,13 @@ impl Focusable for LauncherView {
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.painted {
+            self.painted = true;
+            debug!(
+                elapsed_us = self.opened.elapsed().as_micros(),
+                "first frame built"
+            );
+        }
         // The panel fills the surface: the compositor blurs the whole window, so
         // a transparent margin would show as a square blurred band.
         let body = self.render_body(cx);
@@ -834,8 +899,8 @@ impl Render for LauncherView {
                     .overflow_hidden()
                     .rounded_md()
                     .border_1()
-                    .border_color(hsla(0.0, 0.0, 1.0, 0.16))
-                    .bg(hsla(0.58, 0.08, 0.10, self.panel_alpha))
+                    .border_color(theme::frame())
+                    .bg(theme::panel(self.panel_alpha))
                     .child(self.render_header())
                     .child(self.render_progress())
                     .child(div().flex_1().min_h_0().child(body))
