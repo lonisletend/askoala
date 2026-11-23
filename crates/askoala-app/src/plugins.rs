@@ -7,11 +7,15 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
+use askoala_clip_stack::{ClipConfig, ClipStack, Limits, Paster};
 use askoala_core::{
-    AppPaths,
+    AppPaths, AppearanceMode, ClipboardConfig,
     provider::{CommandInfo, Provider, ProviderSet},
 };
 use askoala_launch::{AppActivator, LaunchConfig, LaunchProvider};
+use askoala_platform_linux::{
+    CLIPBOARD_CAPABILITY, GnomeExtension, PASTE_CAPABILITY, WINDOW_STYLE_CAPABILITY,
+};
 use askoala_plugin_manager::PluginManager;
 use askoala_plugin_runtime::{PluginHost, RuntimeConfig};
 use askoala_ui::ShortcutsProvider;
@@ -22,6 +26,7 @@ use tracing::info;
 /// runtime; [`Catalog::provider_set`] builds the routing for new windows.
 pub(crate) struct Catalog {
     host: Arc<PluginHost>,
+    clip_stack: Arc<ClipStack>,
     launch: Arc<LaunchProvider>,
     /// The plugin manager and demo commands.
     builtins: Vec<Arc<dyn Provider>>,
@@ -32,19 +37,40 @@ pub(crate) struct Catalog {
 impl Catalog {
     pub(crate) fn new(
         paths: &AppPaths,
-        activator: Arc<dyn AppActivator>,
+        clipboard: &ClipboardConfig,
+        platform: Platform,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let host = Arc::new(host(paths));
-        let mut others: Vec<Arc<dyn Provider>> = vec![Arc::new(ShortcutsProvider)];
+        let clip_stack = Arc::new(
+            ClipStack::new(
+                &paths.state_dir.join("clipboard.sqlite"),
+                ClipConfig {
+                    limits: Limits {
+                        max_items: clipboard.max_items,
+                        retention_secs: i64::from(clipboard.retention_days) * 86_400,
+                        max_item_bytes: clipboard.max_item_bytes,
+                    },
+                    skip_secrets: clipboard.skip_secrets,
+                    exclude_apps: clipboard.exclude_apps.clone(),
+                },
+            )
+            .with_paster(platform.paster),
+        );
+        let mut others: Vec<Arc<dyn Provider>> = vec![
+            Arc::clone(&clip_stack) as Arc<dyn Provider>,
+            Arc::new(ShortcutsProvider),
+        ];
         others.extend(askoala_fake_providers::providers());
         let mut builtin_infos = vec![askoala_launch::command_info()];
         builtin_infos.extend(others.iter().map(|provider| provider.info()));
-        let manager: Arc<dyn Provider> = Arc::new(PluginManager::new(
-            Arc::clone(&host),
-            builtin_infos,
-            on_change,
-        ));
+        let watched = Arc::clone(&clip_stack);
+        let appearance = platform.appearance;
+        let manager: Arc<dyn Provider> = Arc::new(
+            PluginManager::new(Arc::clone(&host), builtin_infos, on_change).with_integrations(
+                Arc::new(move || integration_status(appearance, watched.is_watching())),
+            ),
+        );
         let mut builtins = vec![manager];
         builtins.extend(others);
         let commands = commands(&builtins, &host);
@@ -53,7 +79,7 @@ impl Catalog {
                 LaunchConfig::from_env(paths.database_file()),
                 commands.clone(),
             )
-            .with_activator(activator),
+            .with_activator(platform.activator),
         );
         for status in host.statuses() {
             info!(
@@ -65,10 +91,15 @@ impl Catalog {
         }
         Self {
             host,
+            clip_stack,
             launch,
             builtins,
             indexed: Mutex::new(commands),
         }
+    }
+
+    pub(crate) fn clip_stack(&self) -> &Arc<ClipStack> {
+        &self.clip_stack
     }
 
     /// Rediscovers plugins, e.g. after `askoala plugin install`.
@@ -93,6 +124,61 @@ impl Catalog {
     }
 }
 
+/// Desktop shell integrations the built-in commands use.
+pub(crate) struct Platform {
+    pub activator: Arc<dyn AppActivator>,
+    pub paster: Arc<dyn Paster>,
+    pub appearance: AppearanceMode,
+}
+
+/// Rows for the plugin manager's "Desktop Integration" entry.
+fn integration_status(appearance: AppearanceMode, watching: bool) -> Vec<(String, String)> {
+    let extension = GnomeExtension::connect();
+    let has = |capability: &str| {
+        extension
+            .as_ref()
+            .is_ok_and(|extension| extension.has_capability(capability))
+    };
+    let row = |name: &str, state: &str| (name.to_owned(), state.to_owned());
+    vec![
+        match &extension {
+            Ok(extension) => row(
+                "Extension",
+                &format!(
+                    "protocol {}: {}",
+                    extension.protocol_version(),
+                    extension.capabilities().join(", ")
+                ),
+            ),
+            Err(error) => row("Extension", &format!("unavailable ({error})")),
+        },
+        row(
+            "Clipboard",
+            match (watching, has(CLIPBOARD_CAPABILITY)) {
+                (true, _) => "recording",
+                (false, true) => "not recording (daemon not supervised)",
+                (false, false) => "not recording (no clipboard-v1)",
+            },
+        ),
+        row(
+            "Paste",
+            if has(PASTE_CAPABILITY) {
+                "into the previous window"
+            } else {
+                "copy only"
+            },
+        ),
+        row(
+            "Blur",
+            &match (appearance.wants_blur(), has(WINDOW_STYLE_CAPABILITY)) {
+                (false, _) => format!("off (appearance.mode = {})", appearance.as_str()),
+                (true, true) => format!("on (appearance.mode = {})", appearance.as_str()),
+                (true, false) => "unavailable (no window-style-v1)".to_owned(),
+            },
+        ),
+    ]
+}
+
 /// Commands launch offers next to applications.
 fn commands(builtins: &[Arc<dyn Provider>], host: &PluginHost) -> Vec<CommandInfo> {
     builtins
@@ -112,6 +198,7 @@ fn reserved() -> Vec<String> {
     reserved.push(askoala_launch::COMMAND_ID.to_owned());
     reserved.push(askoala_plugin_manager::COMMAND_ID.to_owned());
     reserved.push(askoala_ui::SHORTCUTS_COMMAND_ID.to_owned());
+    reserved.push(askoala_clip_stack::COMMAND_ID.to_owned());
     reserved
 }
 

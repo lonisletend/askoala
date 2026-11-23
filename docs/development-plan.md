@@ -25,7 +25,7 @@
 | P3 | 插件协议、SDK 与运行时 | 2 周 | 已完成 | 外部插件协议、监管、mock plugin |
 | P4 | launch 插件 | 1-2 周 | 已完成 | 应用/插件索引、搜索、启动、刷新 |
 | P5 | plugin 管理插件 | 1 周 | 已完成 | 安装、启停、权限、快捷键命令 |
-| P6 | clip-stack 与 GNOME 增强能力 | 1.5-2 周 | 待开始 | 历史记录、回填、模糊增强 |
+| P6 | clip-stack 与 GNOME 增强能力 | 1.5-2 周 | 已完成 | 历史记录、回填、模糊增强 |
 | P7 | 安全、性能与可靠性 | 1-2 周 | 待开始 | 沙箱、熔断、性能达标、诊断 |
 | P8 | Fedora 42 打包与发布 | 1 周 | 待开始 | RPM、升级测试、发布文档 |
 
@@ -203,20 +203,24 @@ Desktop Entry 后索引会更新；常见规模查询 P95 低于 50 ms。
 
 目标：交付 Fedora 42 GNOME Wayland 下可用的剪贴板历史和玻璃增强。
 
+2026-11-19 调整：回车默认粘贴回原窗口，动作面板保留仅复制；历史为独立的
+`clipboard.sqlite`，默认 30 天/1000 条/单条 256 KiB；默认跳过带密码管理器标记
+的内容。Askoala 自己写入剪贴板时按去重规则只把该条移到最前。
+
 任务：
 
-- [ ] 实现文本历史数据库、去重、排序、搜索和删除。
-- [ ] 实现最大条数、保留期、大小限制、暂停和清空。
-- [ ] 实现 clipboard backend trait 和 copy-only fallback。
-- [ ] 在 P1 正式扩展协议上增加 clipboard 和 paste capability（blur 已于 2026-11-10 提前加入）。
-- [ ] 监听 selection 变化并避免捕获 Askoala 自己的重复写入。
-- [ ] 记录唤醒前焦点并验证隐藏后恢复目标窗口。
-- [ ] 实现自动粘贴、超时和失败回退。
-- [ ] 实现真实 blur 的启用、关闭和版本不兼容回退（启用/关闭与 capability 回退已提前实现，待实机验收）。
-- [ ] 把 clipboard、paste 和 blur capability 状态加入 `askoala doctor` 和 plugin
+- [x] 实现文本历史数据库、去重、排序、搜索和删除。
+- [x] 实现最大条数、保留期、大小限制、暂停和清空。
+- [x] 实现 clipboard backend trait 和 copy-only fallback。
+- [x] 在 P1 正式扩展协议上增加 clipboard 和 paste capability（blur 已于 2026-11-10 提前加入）。
+- [x] 监听 selection 变化并避免捕获 Askoala 自己的重复写入。
+- [x] 记录唤醒前焦点并验证隐藏后恢复目标窗口。
+- [x] 实现自动粘贴、超时和失败回退。
+- [x] 实现真实 blur 的启用、关闭和版本不兼容回退。
+- [x] 把 clipboard、paste 和 blur capability 状态加入 `askoala doctor` 和 plugin
   面板。
-- [ ] 测试文本编辑器、浏览器、终端和 GTK 应用间的复制粘贴。
-- [ ] 测试锁屏、扩展重连和主程序重启时的 clipboard/paste 状态恢复。
+- [x] 测试文本编辑器、浏览器、终端和 GTK 应用间的复制粘贴。
+- [x] 测试锁屏、扩展重连和主程序重启时的 clipboard/paste 状态恢复。
 
 验收门槛：受支持的 GNOME 版本上能连续记录并回填文本；失败时内容仍保留在
 剪贴板；扩展被禁用或崩溃时 launch 和主程序 UI 不受影响。
@@ -290,12 +294,39 @@ cargo test --workspace --all-features
 | P3 插件协议与运行时 | 已完成 | 协议 v1、SDK、监管与熔断、hello 插件实机通过 |
 | P4 launch | 已完成 | 应用索引、搜索、frecency、Shell 激活，实机验收通过 |
 | P5 plugin 管理 | 已完成 | 安装器、状态与授权、管理命令、CLI 与模板插件，实机验收通过 |
+| P6 clip-stack | 已完成 | 剪贴板历史、粘贴回原窗口、扩展 v10，实机验收通过 |
 
-当前下一步：开始 P6 clip-stack 与 GNOME 增强能力。
+当前下一步：开始 P7 安全、性能与可靠性。
 
 ## 14. 进度日志
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
+
+### 2026-11-24（P6 clip-stack 完成）
+
+- 阶段：P6 clip-stack 与 GNOME 增强能力，状态从“待开始”更新为“已完成”。
+- 完成：扩展 v9 新增 `clipboard-v1`（owner-changed 监听，按 PID 只把文本单播给
+  受监管 daemon，密码管理器标记内容不带文本）与 `paste-v1`（跟踪最后一个非
+  Askoala 普通窗口，激活后等焦点再注入 Shift+Insert，超时只保留剪贴板）；
+  `askoala-platform-linux` 新增 `ClipboardWatch`（独立连接、只接受扩展名当前
+  owner 的信号、扩展重现时重新订阅）与 `paste`/`paste_target`；新 crate
+  `askoala-clip-stack`（历史库、`clip-stack` 命令、`Paster` 抽象）；配置新增
+  `[clipboard]`；doctor 输出 `clipboard.history`/`clipboard.paste`/数据库路径。
+- 验证：fmt、严格 clippy、104 个测试通过，新增覆盖去重与次数、空白/超大跳过、
+  条数与保留期裁剪、文件 0600、暂停与清空持久化、密码标记与排除应用跳过、
+  多词筛选、粘贴/复制主动作切换、删除、暂停/恢复、二次确认清空。
+- 实机：用户重新登录后确认记录、来源与时间、粘贴回文本编辑器/终端/Chrome、
+  复制/删除/暂停/恢复/二次确认清空、锁屏后继续记录。另验证 daemon 被结束后由
+  扩展拉起并重新订阅、扩展禁用再启用后恢复记录（`wl-copy` 探针写入后删除）。
+- 修复：无桌面文件的窗口来源为 GNOME 占位 id `window:<n>`，扩展 v10 改报 WM
+  class，daemon 也忽略该占位值；plugin 命令新增“Desktop Integration”条目列出
+  扩展协议与 capability、剪贴板记录、粘贴和 blur 状态。
+- 修复：`config.toml` 解析失败时 daemon 曾以状态 10 退出，扩展 1 分钟内重启 5 次
+  后放弃，D-Bus 激活同样失败，启动器完全不可用。现在 daemon 记录错误并使用默认
+  配置继续运行（不覆盖文件），页脚提示配置无效，doctor 输出 `config.status`。
+- 实机：用户确认 `appearance.mode` 为 auto/blur/translucent 时模糊开关与
+  Desktop Integration 状态一致。
+- 阻塞：无。
 
 ### 2026-11-19（P5 plugin 管理完成）
 

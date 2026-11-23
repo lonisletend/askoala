@@ -13,14 +13,16 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use askoala_clip_stack::{ClipStack, Paster};
 use askoala_core::{
     AppConfig, AppPaths, AppearanceMode, CommandRequest, Database, WindowStep, plan_window,
     provider::ProviderSet,
 };
 use askoala_launch::AppActivator;
 use askoala_platform_linux::{
-    APP_LAUNCH_CAPABILITY, GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY,
-    SUPERVISOR_ENV, WINDOW_STYLE_CAPABILITY, watch_extension,
+    APP_LAUNCH_CAPABILITY, CLIPBOARD_CAPABILITY, ClipboardWatch, GNOME_SUPERVISOR, GnomeExtension,
+    LAUNCHER_SUPERVISOR_CAPABILITY, PASTE_CAPABILITY, SUPERVISOR_ENV, WINDOW_STYLE_CAPABILITY,
+    watch_extension,
 };
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
@@ -31,7 +33,7 @@ use tracing_subscriber::EnvFilter;
 
 use broker::{CommandBroker, CommandEnvelope, CommandResponse, DaemonEvent};
 use cli::{Cli, Operation};
-use plugins::Catalog;
+use plugins::{Catalog, Platform};
 
 const EXIT_RUNTIME_ERROR: u8 = 10;
 const EXIT_REQUEST_REJECTED: u8 = 11;
@@ -81,11 +83,18 @@ struct DaemonOptions {
     /// Started by the GNOME extension, which keeps the window out of the
     /// window list. Only such a daemon may replace another one.
     supervised: bool,
+    /// config.toml failed to parse; defaults are in use.
+    config_invalid: bool,
 }
 
 fn run_daemon() -> Result<ExitCode> {
     let paths = AppPaths::discover().context("failed to initialize XDG paths")?;
-    let config = AppConfig::load_or_create(&paths).context("failed to load configuration")?;
+    // A typo in config.toml must not take the launcher down: exiting here
+    // would make the GNOME extension give up after five quick restarts.
+    let (config, config_error) = AppConfig::load_or_default(&paths);
+    if let Some(error) = &config_error {
+        error!(%error, "invalid configuration; using defaults until it is fixed");
+    }
     let database = Database::open(&paths).context("failed to initialize database")?;
     info!(
         schema_version = database.schema_version(),
@@ -96,15 +105,26 @@ fn run_daemon() -> Result<ExitCode> {
         restore_query: Duration::from_secs(config.window.restore_query_seconds),
         appearance: config.appearance.mode,
         supervised: std::env::var(SUPERVISOR_ENV).is_ok_and(|value| value == GNOME_SUPERVISOR),
+        config_invalid: config_error.is_some(),
     };
 
     let (broker, mut events) = CommandBroker::new();
     let changed = broker.clone();
     let catalog = Arc::new(Catalog::new(
         &paths,
-        Arc::new(ShellActivator),
+        &config.clipboard,
+        Platform {
+            activator: Arc::new(ShellActivator),
+            paster: Arc::new(ShellPaster),
+            appearance: config.appearance.mode,
+        },
         Arc::new(move || changed.notify(DaemonEvent::PluginsChanged)),
     ));
+    let clipboard = config
+        .clipboard
+        .record
+        .then(|| start_clipboard_watch(Arc::clone(catalog.clip_stack())))
+        .flatten();
 
     dbus::start_server(options.supervised, broker.clone())?;
     let watcher = broker.clone();
@@ -113,7 +133,7 @@ fn run_daemon() -> Result<ExitCode> {
 
     Application::new().run(move |cx: &mut App| {
         askoala_ui::init(cx);
-        let daemon = Rc::new(RefCell::new(Daemon::new(options, catalog)));
+        let daemon = Rc::new(RefCell::new(Daemon::new(options, catalog, clipboard)));
         Daemon::attach_extension(&daemon, cx);
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
@@ -152,6 +172,8 @@ struct Daemon {
     /// An open window keeps the set it was opened with.
     providers: Arc<ProviderSet>,
     catalog: Arc<Catalog>,
+    /// Receives copies from the extension; `None` when recording is off.
+    clipboard: Option<ClipboardWatch>,
 }
 
 struct OpenWindow {
@@ -170,7 +192,11 @@ enum CloseReason {
 }
 
 impl Daemon {
-    fn new(options: DaemonOptions, catalog: Arc<Catalog>) -> Self {
+    fn new(
+        options: DaemonOptions,
+        catalog: Arc<Catalog>,
+        clipboard: Option<ClipboardWatch>,
+    ) -> Self {
         Self {
             options,
             window: None,
@@ -179,6 +205,7 @@ impl Daemon {
             handing_off: false,
             providers: catalog.provider_set(),
             catalog,
+            clipboard,
         }
     }
 
@@ -236,7 +263,10 @@ impl Daemon {
     fn open(daemon: &SharedDaemon, request: &CommandRequest, cx: &mut App) -> Result<()> {
         let (window_options, query) = {
             let daemon = daemon.borrow();
-            let backend = if daemon.options.supervised {
+            // The footer is the one place a user always sees.
+            let backend = if daemon.options.config_invalid {
+                "config.toml is invalid, using defaults; run askoala doctor"
+            } else if daemon.options.supervised {
                 "GNOME extension supervised"
             } else {
                 "unsupervised"
@@ -298,6 +328,36 @@ impl Daemon {
         };
     }
 
+    /// Subscribes to copies; the extension accepts only the daemon it
+    /// supervises, so an unsupervised one keeps a read-only history.
+    fn watch_clipboard(&self, extension: &GnomeExtension) {
+        let clip_stack = self.catalog.clip_stack();
+        let Some(watch) = &self.clipboard else {
+            clip_stack.set_watching(false);
+            return;
+        };
+        if !extension.has_capability(CLIPBOARD_CAPABILITY) {
+            info!("GNOME extension lacks clipboard-v1; clipboard history is not recorded");
+            clip_stack.set_watching(false);
+            return;
+        }
+        let watching = match watch.register() {
+            Ok(true) => {
+                info!("recording clipboard history");
+                true
+            }
+            Ok(false) => {
+                info!("GNOME extension sends copies only to its supervised daemon");
+                false
+            }
+            Err(error) => {
+                warn!(error = ?error, "cannot subscribe to clipboard changes");
+                false
+            }
+        };
+        clip_stack.set_watching(watching);
+    }
+
     /// Applies window styling and, for an unsupervised daemon, hands over to
     /// a supervised one. Runs at startup and whenever the extension appears.
     fn attach_extension(daemon: &SharedDaemon, cx: &mut App) {
@@ -306,11 +366,13 @@ impl Daemon {
             Err(error) => {
                 info!(%error, "GNOME extension unavailable; running without it");
                 daemon.borrow_mut().blurred = false;
+                daemon.borrow().catalog.clip_stack().set_watching(false);
                 return;
             }
         };
         let appearance = daemon.borrow().options.appearance;
         daemon.borrow_mut().blurred = configure_windows(&extension, appearance);
+        daemon.borrow().watch_clipboard(&extension);
 
         let supervised = daemon.borrow().options.supervised;
         if supervised || !extension.has_capability(LAUNCHER_SUPERVISOR_CAPABILITY) {
@@ -354,6 +416,38 @@ impl AppActivator for ShellActivator {
             .map_err(|error| error.to_string())?;
         info!(desktop_id, %result, "opened application through GNOME Shell");
         Ok(result != "not-found")
+    }
+}
+
+fn start_clipboard_watch(clip_stack: Arc<ClipStack>) -> Option<ClipboardWatch> {
+    ClipboardWatch::start(move |event| {
+        let recorded = clip_stack.record(&event.text, &event.source_app, event.secret);
+        tracing::debug!(?recorded, source = %event.source_app, "clipboard changed");
+    })
+    .inspect_err(|error| warn!(%error, "clipboard watcher unavailable"))
+    .ok()
+}
+
+/// Pastes through the GNOME extension when it offers `paste-v1`.
+struct ShellPaster;
+
+impl Paster for ShellPaster {
+    fn target(&self) -> Option<String> {
+        let extension = GnomeExtension::connect().ok()?;
+        if !extension.has_capability(PASTE_CAPABILITY) {
+            return None;
+        }
+        extension
+            .paste_target()
+            .ok()
+            .filter(|name| !name.is_empty())
+    }
+
+    fn paste(&self, text: &str) -> Result<bool, String> {
+        let extension = GnomeExtension::connect().map_err(|error| error.to_string())?;
+        let result = extension.paste(text).map_err(|error| error.to_string())?;
+        info!(%result, "pasting through GNOME Shell");
+        Ok(result == "scheduled")
     }
 }
 

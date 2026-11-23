@@ -25,6 +25,8 @@ const PLUGIN_PREFIX: &str = "plugin:";
 const BUILTIN_PREFIX: &str = "builtin:";
 
 type OnChange = Arc<dyn Fn() + Send + Sync>;
+/// Desktop integration rows (name, state), e.g. clipboard and blur.
+type IntegrationStatus = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
 
 pub struct PluginManager {
     host: Arc<PluginHost>,
@@ -34,6 +36,7 @@ pub struct PluginManager {
     on_change: OnChange,
     /// Result of the last action, shown above the list until the next one.
     notice: Mutex<Option<Notice>>,
+    integrations: Option<IntegrationStatus>,
 }
 
 #[derive(Clone)]
@@ -50,7 +53,39 @@ impl PluginManager {
             builtins,
             on_change,
             notice: Mutex::default(),
+            integrations: None,
         }
+    }
+
+    /// Adds a "Desktop Integration" entry listing what the platform offers.
+    #[must_use]
+    pub fn with_integrations(mut self, status: IntegrationStatus) -> Self {
+        self.integrations = Some(status);
+        self
+    }
+
+    fn integration_item(&self) -> Option<ListItem> {
+        let rows = (self.integrations.as_ref()?)();
+        let summary = rows
+            .iter()
+            .filter(|(name, _)| name != "Extension")
+            .map(|(name, state)| format!("{name}: {state}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Some(ListItem {
+            id: "integration".to_owned(),
+            title: "Desktop Integration".to_owned(),
+            subtitle: Some(summary),
+            icon: Some(Icon::Glyph("◎".to_owned())),
+            accessories: vec!["GNOME".to_owned()],
+            detail: Some(Detail {
+                body: "What the Askoala GNOME Shell extension currently provides. \
+                       `askoala doctor` prints the same with more detail."
+                    .to_owned(),
+                metadata: rows,
+            }),
+            actions: vec![Action::copy("askoala doctor")],
+        })
     }
 
     fn set_notice(&self, ok: bool, text: String) {
@@ -72,6 +107,12 @@ impl PluginManager {
             filter.is_empty() || id.contains(&filter) || name.to_lowercase().contains(&filter)
         };
         let mut items: Vec<ListItem> = self.take_notice().map(notice_item).into_iter().collect();
+        if matches(
+            "integration",
+            "desktop integration gnome clipboard paste blur",
+        ) {
+            items.extend(self.integration_item());
+        }
         items.extend(
             self.host
                 .statuses()

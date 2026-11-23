@@ -220,6 +220,7 @@ name = "askoala-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "askoala-clip-stack",
  "askoala-core",
  "askoala-fake-providers",
  "askoala-launch",
@@ -235,6 +236,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zbus",
+]
+
+[[package]]
+name = "askoala-clip-stack"
+version = "0.1.0"
+dependencies = [
+ "askoala-core",
+ "rusqlite",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]

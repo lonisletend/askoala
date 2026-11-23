@@ -5,15 +5,20 @@
 //! Wayland client cannot do on GNOME: keeping the window out of the Dock and
 //! Alt+Tab (only for a daemon it spawned), centering it, and background blur.
 
-use std::thread;
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+};
 
 use thiserror::Error;
 use tracing::warn;
 use zbus::{
     MatchRule,
+    blocking::fdo::DBusProxy,
     blocking::{Connection, MessageIterator, Proxy},
     fdo::NameOwnerChanged,
     message::Type as MessageType,
+    names::{BusName, OwnedUniqueName},
 };
 
 pub const GNOME_PLATFORM_BUS_NAME: &str = "com.lonestack.askoala.Platform.Gnome";
@@ -27,6 +32,11 @@ pub const LAUNCHER_SUPERVISOR_CAPABILITY: &str = "launcher-supervisor-v1";
 pub const WINDOW_STYLE_CAPABILITY: &str = "window-style-v1";
 /// `LaunchApp`: activate or launch applications the way the Dash does.
 pub const APP_LAUNCH_CAPABILITY: &str = "app-launch-v1";
+/// `WatchClipboard` and the `ClipboardChanged` signal, sent only to the
+/// daemon the extension supervises.
+pub const CLIPBOARD_CAPABILITY: &str = "clipboard-v1";
+/// `GetPasteTarget` and `Paste`: paste into the window active before Askoala.
+pub const PASTE_CAPABILITY: &str = "paste-v1";
 /// Environment variable the extension sets on the daemon it supervises.
 pub const SUPERVISOR_ENV: &str = "ASKOALA_SUPERVISOR";
 pub const GNOME_SUPERVISOR: &str = "gnome-shell";
@@ -172,6 +182,26 @@ impl GnomeExtension {
         self.call("LaunchApp", &(desktop_id, new_window))
     }
 
+    /// Name of the app [`Self::paste`] would paste into; empty when none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn paste_target(&self) -> Result<String, PlatformError> {
+        self.call("GetPasteTarget", &())
+    }
+
+    /// Puts `text` on the clipboard and pastes it into the window that was
+    /// active before Askoala. Returns `scheduled`, or `copied` when there is
+    /// no target window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn paste(&self, text: &str) -> Result<String, PlatformError> {
+        self.call("Paste", &(text,))
+    }
+
     fn call<B, R>(&self, method: &str, body: &B) -> Result<R, PlatformError>
     where
         B: serde::ser::Serialize + zbus::zvariant::DynamicType,
@@ -212,6 +242,108 @@ fn watch(on_appeared: &impl Fn()) -> Result<(), zbus::Error> {
             && signal.args()?.new_owner().is_some()
         {
             on_appeared();
+        }
+    }
+    Ok(())
+}
+
+/// A copy reported by the extension. Secrets carry no text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClipboardEvent {
+    pub text: String,
+    /// Desktop id (or WM class) of the focused app when the copy happened.
+    pub source_app: String,
+    /// Marked by a password manager (`x-kde-passwordManagerHint`).
+    pub secret: bool,
+}
+
+/// Receives `ClipboardChanged` on a dedicated connection. The extension
+/// sends the signal only to the connection that called `WatchClipboard`, so
+/// [`ClipboardWatch::register`] must run again whenever it reappears.
+#[derive(Clone)]
+pub struct ClipboardWatch {
+    connection: Connection,
+}
+
+impl ClipboardWatch {
+    /// Starts a thread that calls `on_change` for each copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session bus is unavailable.
+    pub fn start(
+        on_change: impl Fn(ClipboardEvent) + Send + 'static,
+    ) -> Result<Self, PlatformError> {
+        let connection = Connection::session().map_err(PlatformError::SessionBus)?;
+        let reader = connection.clone();
+        thread::Builder::new()
+            .name("askoala-clipboard-watch".to_owned())
+            .spawn(move || {
+                if let Err(error) = read_clipboard(&reader, &on_change) {
+                    warn!(%error, "clipboard watcher stopped");
+                }
+            })
+            .map_err(|error| {
+                PlatformError::SessionBus(zbus::Error::InputOutput(Arc::new(error)))
+            })?;
+        Ok(Self { connection })
+    }
+
+    /// Subscribes to copies. Returns false when the extension refused,
+    /// e.g. because it did not start this daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn register(&self) -> Result<bool, PlatformError> {
+        proxy(&self.connection)?
+            .call("WatchClipboard", &())
+            .map_err(PlatformError::Dbus)
+    }
+}
+
+fn read_clipboard(
+    connection: &Connection,
+    on_change: &impl Fn(ClipboardEvent),
+) -> Result<(), zbus::Error> {
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .interface(GNOME_PLATFORM_INTERFACE)?
+        .path(GNOME_PLATFORM_OBJECT_PATH)?
+        .member("ClipboardChanged")?
+        .build();
+    let bus = DBusProxy::new(connection)?;
+    // Only the current owner of the extension's name may report copies.
+    let owner: Mutex<Option<OwnedUniqueName>> = Mutex::default();
+    let is_extension = |sender: &str| {
+        let mut owner = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owner.as_deref().is_some_and(|name| name.as_str() == sender) {
+            return true;
+        }
+        *owner = BusName::try_from(GNOME_PLATFORM_BUS_NAME)
+            .ok()
+            .and_then(|name| bus.get_name_owner(name).ok());
+        owner.as_deref().is_some_and(|name| name.as_str() == sender)
+    };
+    for message in MessageIterator::for_match_rule(rule, connection, Some(64))? {
+        let message = message?;
+        let header = message.header();
+        let Some(sender) = header.sender() else {
+            continue;
+        };
+        if !is_extension(sender.as_str()) {
+            warn!(%sender, "ignoring ClipboardChanged from another client");
+            continue;
+        }
+        match message.body().deserialize::<(String, String, bool)>() {
+            Ok((text, source_app, secret)) => on_change(ClipboardEvent {
+                text,
+                source_app,
+                secret,
+            }),
+            Err(error) => warn!(%error, "malformed ClipboardChanged"),
         }
     }
     Ok(())

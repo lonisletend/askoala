@@ -3,8 +3,8 @@ use std::{env, path::Path, process::Command};
 use anyhow::{Context as _, Result};
 use askoala_core::{AppConfig, AppPaths, Database, SCHEMA_VERSION};
 use askoala_platform_linux::{
-    GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, SUPERVISOR_ENV,
-    WINDOW_STYLE_CAPABILITY,
+    CLIPBOARD_CAPABILITY, GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY,
+    PASTE_CAPABILITY, SUPERVISOR_ENV, WINDOW_STYLE_CAPABILITY,
 };
 use askoala_ui::APP_ID;
 use zbus::{blocking::Connection, blocking::fdo::DBusProxy, names::BusName};
@@ -16,7 +16,7 @@ const EXTENSION_UUID: &str = "askoala@askoala.lonestack.com";
 pub(crate) fn run() -> Result<()> {
     let paths = AppPaths::discover().context("failed to initialize XDG paths")?;
     let database = Database::open(&paths).context("failed to initialize database")?;
-    let config = AppConfig::load_or_create(&paths).context("failed to load configuration")?;
+    let (config, config_error) = AppConfig::load_or_default(&paths);
     let extension = GnomeExtension::connect();
     let session_type = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_owned());
     let shell_version = command_line("gnome-shell", &["--version"]);
@@ -30,12 +30,13 @@ pub(crate) fn run() -> Result<()> {
     // The extension is optional, so only a non-Wayland session is a warning.
     println!(
         "doctor.status={}",
-        if session_type == "wayland" {
+        if session_type == "wayland" && config_error.is_none() {
             "ok"
         } else {
             "warning"
         }
     );
+    print_config(&paths, config_error.as_ref());
     println!("session.type={session_type}");
     println!("session.wayland={}", session_type == "wayland");
     println!("shell.version={shell_version}");
@@ -60,7 +61,7 @@ pub(crate) fn run() -> Result<()> {
         }
     }
     let extension = extension.ok();
-    let has = |capability| {
+    let has = |capability: &str| {
         extension
             .as_ref()
             .is_some_and(|extension| extension.has_capability(capability))
@@ -79,6 +80,7 @@ pub(crate) fn run() -> Result<()> {
     );
     println!("daemon.pid={owner_pid}");
     println!("daemon.supervisor={supervisor}");
+    print_clipboard(&config, &paths, &has, &supervisor);
     let window_list = extension
         .as_ref()
         .filter(|_| has(LAUNCHER_SUPERVISOR_CAPABILITY))
@@ -110,6 +112,51 @@ pub(crate) fn run() -> Result<()> {
     Ok(())
 }
 
+fn print_clipboard(
+    config: &AppConfig,
+    paths: &AppPaths,
+    has: &impl Fn(&str) -> bool,
+    supervisor: &str,
+) {
+    // The extension sends copies only to the daemon it supervises.
+    println!(
+        "clipboard.history={}",
+        match (
+            config.clipboard.record,
+            has(CLIPBOARD_CAPABILITY),
+            supervisor == GNOME_SUPERVISOR
+        ) {
+            (false, _, _) => "disabled",
+            (true, true, true) => "recording",
+            (true, true, false) => "waiting-for-supervised-daemon",
+            (true, false, _) => "unavailable",
+        }
+    );
+    println!(
+        "clipboard.paste={}",
+        if has(PASTE_CAPABILITY) {
+            "gnome-extension"
+        } else {
+            "copy-only"
+        }
+    );
+    println!(
+        "clipboard.database={}",
+        paths.state_dir.join("clipboard.sqlite").display()
+    );
+}
+
+fn print_config(paths: &AppPaths, error: Option<&askoala_core::ConfigError>) {
+    println!(
+        "config.status={}",
+        error.map_or_else(
+            || "ok".to_owned(),
+            |error| format!("invalid, using defaults: {}", one_line(&error.to_string()))
+        )
+    );
+    println!("config.path={}", paths.config_file().display());
+}
+
 /// Reports the PID owning the application name and who supervises it, read
 /// from the environment the GNOME extension sets on its daemon.
 fn daemon_owner() -> (String, String) {
@@ -138,6 +185,7 @@ fn print_plugins(paths: &AppPaths) {
             askoala_launch::COMMAND_ID.to_owned(),
             askoala_plugin_manager::COMMAND_ID.to_owned(),
             askoala_ui::SHORTCUTS_COMMAND_ID.to_owned(),
+            askoala_clip_stack::COMMAND_ID.to_owned(),
         ],
     );
     println!("plugins.count={}", discovery.plugins.len());

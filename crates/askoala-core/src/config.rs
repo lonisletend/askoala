@@ -10,6 +10,37 @@ use crate::AppPaths;
 pub struct AppConfig {
     pub window: WindowConfig,
     pub appearance: AppearanceConfig,
+    pub clipboard: ClipboardConfig,
+}
+
+/// Clipboard history (`clip-stack`), see `docs/design.md` section 8.2.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    /// Record copies reported by the GNOME extension.
+    pub record: bool,
+    pub max_items: usize,
+    pub retention_days: u32,
+    /// Larger copies are not recorded.
+    pub max_item_bytes: usize,
+    /// Skip copies a password manager marks as secret.
+    pub skip_secrets: bool,
+    /// Desktop ids whose copies are never recorded, e.g.
+    /// `org.keepassxc.KeePassXC`.
+    pub exclude_apps: Vec<String>,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            record: true,
+            max_items: 1000,
+            retention_days: 30,
+            max_item_bytes: 256 * 1024,
+            skip_secrets: true,
+            exclude_apps: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -112,6 +143,17 @@ impl AppConfig {
         }
     }
 
+    /// Like [`Self::load_or_create`], but a broken file falls back to the
+    /// defaults so the launcher keeps working; the error is returned for
+    /// reporting. The file is never overwritten.
+    #[must_use]
+    pub fn load_or_default(paths: &AppPaths) -> (Self, Option<ConfigError>) {
+        match Self::load_or_create(paths) {
+            Ok(config) => (config, None),
+            Err(error) => (Self::default(), Some(error)),
+        }
+    }
+
     fn write(&self, path: &Path) -> Result<(), ConfigError> {
         let contents = toml::to_string_pretty(self)?;
         fs::write(path, contents).map_err(|source| ConfigError::Write {
@@ -138,6 +180,30 @@ mod tests {
         assert_eq!(created, AppConfig::default());
         assert_eq!(loaded, created);
         assert!(paths.config_file().is_file());
+    }
+
+    #[test]
+    fn clipboard_defaults_fill_partial_sections() {
+        let config: AppConfig =
+            toml::from_str("[clipboard]\nexclude_apps = [\"org.keepassxc.KeePassXC\"]\n").unwrap();
+        assert_eq!(config.clipboard.max_items, 1000);
+        assert_eq!(config.clipboard.retention_days, 30);
+        assert!(config.clipboard.skip_secrets);
+        assert_eq!(config.clipboard.exclude_apps, ["org.keepassxc.KeePassXC"]);
+    }
+
+    #[test]
+    fn broken_file_falls_back_to_defaults_without_overwriting() {
+        let root = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(root.path()).unwrap();
+        std::fs::write(paths.config_file(), "[appearance]\nmode = auto\n").unwrap();
+        let (config, error) = AppConfig::load_or_default(&paths);
+        assert_eq!(config, AppConfig::default());
+        assert!(matches!(error, Some(ConfigError::Parse { .. })));
+        assert_eq!(
+            std::fs::read_to_string(paths.config_file()).unwrap(),
+            "[appearance]\nmode = auto\n"
+        );
     }
 
     #[test]

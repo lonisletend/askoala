@@ -375,6 +375,23 @@ SDK 提供：
 首版保存文本历史，使用 SQLite WAL 和内容 hash 去重。配置包括最大条数、
 保留期、最大单项大小、暂停记录和应用排除列表。
 
+P6 实现：
+
+- 存储：独立文件 `$XDG_STATE_HOME/askoala/clipboard.sqlite`（0600），每次写入
+  按 `max_items`（默认 1000）和 `retention_days`（默认 30）裁剪，启动时也裁剪；
+  超过 `max_item_bytes`（默认 256 KiB）或纯空白的内容不记录。相同文本只更新
+  最近时间和次数，因此从历史里复制或粘贴会把该条移到最前，而不是重复记录。
+- 跳过：密码管理器带 `x-kde-passwordManagerHint` 的复制（`skip_secrets`，默认
+  开启，扩展不发送其文本），以及 `exclude_apps` 中应用的复制；暂停状态持久化。
+- 命令 `clip-stack`（别名 `clip`）：按空格分词全部包含筛选，明细栏显示全文
+  （截断 8000 字符）与次数、来源、时间。主动作为“Paste to <应用>”，无扩展或无
+  目标窗口时主动作为复制；动作面板含复制、删除、暂停/恢复、清空（需二次确认，
+  清空后 VACUUM）。
+- 粘贴：命令在后台线程调用扩展 `Paste`，扩展写入 CLIPBOARD 与 PRIMARY，以新的
+  服务器时间戳激活目标，等目标获得焦点（最多 1 秒，30 ms 轮询，再等 60 ms）后
+  注入 Shift+Insert；目标未获得焦点时只保留剪贴板内容。
+- 无扩展、扩展缺 `clipboard-v1` 或 daemon 未受监管时历史只读，空列表说明原因。
+
 GNOME 完整后端流程：
 
 1. Shell 扩展监听 selection owner 变化，通过 D-Bus 发送文本。
@@ -385,6 +402,8 @@ GNOME 完整后端流程：
 
 剪贴板可能包含密码和令牌。数据库文件权限必须为用户私有；需要支持快速
 暂停和清空。持久化加密、图片、文件列表和密码管理器集成不进入首个 MVP。
+复制内容只单播给受监管 daemon，daemon 只接受扩展总线名当前 owner 发出的
+`ClipboardChanged`。
 
 ### 8.3 plugin
 
@@ -421,12 +440,12 @@ GNOME 完整后端流程：
 - 通过 `Meta.WaylandClient` 启动并监管 daemon，并在其每个新窗口创建时调用一次
   `hide_from_window_list`，使窗口不进入 Dock、Alt+Tab 和概览。
 - 在新窗口首次显示前将其居中到当前显示器，并按配置挂背景模糊。
-- P6：监听剪贴板 owner/content 变化、记录唤醒前的焦点窗口、在明确请求后恢复
-  目标并执行粘贴。
+- 监听剪贴板 owner 变化并把文本单播给受监管 daemon；记录最后一个非 Askoala 的
+  普通焦点窗口；在明确请求后恢复该窗口并注入 Shift+Insert。
 - 通过 `com.lonestack.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小
   D-Bus 接口。
 
-协议版本 2，扩展包版本 7：
+协议版本 2，扩展包版本 10：
 
 | 方法 | 签名 | capability |
 | --- | --- | --- |
@@ -436,6 +455,10 @@ GNOME 完整后端流程：
 | `GetLauncherState` | `(s app_id) -> (b running, s pid, s window)`，window 为 `missing`/`listed`/`hidden` | `launcher-supervisor-v1` |
 | `ConfigureWindows` | `(s app_id, b blur) -> b` | `window-style-v1` |
 | `LaunchApp` | `(s desktop_id, b new_window) -> s`，结果为 `activated`/`launched`/`new-window`/`not-found` | `app-launch-v1` |
+| `WatchClipboard` | `() -> b`；只接受扩展自己启动的 daemon（按调用方 PID 核对） | `clipboard-v1` |
+| 信号 `ClipboardChanged` | `(s text, s source_app, b secret)`，只发给 `WatchClipboard` 的调用方；secret 时 text 为空 | `clipboard-v1` |
+| `GetPasteTarget` | `() -> s`，目标应用名，无目标为空 | `paste-v1` |
+| `Paste` | `(s text) -> s`，`scheduled` 或无目标时 `copied` | `paste-v1` |
 
 调用方不能只依赖扩展包版本判断能力，必须同时检查协议版本和 capability。daemon
 监听扩展总线名的 owner 变化，扩展重新出现时重新配置并尝试移交给受监管 daemon。

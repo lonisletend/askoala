@@ -1,7 +1,9 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -12,7 +14,24 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const BUS_NAME = 'com.lonestack.askoala.Platform.Gnome';
 const OBJECT_PATH = '/com/lonestack/askoala/Platform/Gnome';
 const PROTOCOL_VERSION = 2;
-const CAPABILITIES = ['launcher-supervisor-v1', 'window-style-v1', 'app-launch-v1'];
+const CAPABILITIES = [
+    'launcher-supervisor-v1',
+    'window-style-v1',
+    'app-launch-v1',
+    'clipboard-v1',
+    'paste-v1',
+];
+
+// Password managers (KeePassXC, KDE) mark secrets with this target.
+const SECRET_MIME_TYPE = 'x-kde-passwordManagerHint';
+// Copies larger than this are not forwarded to the daemon.
+const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+// Paste waits for the target window to take focus, polling this often...
+const PASTE_POLL_MS = 30;
+// ...for at most this long; the text stays on the clipboard either way.
+const PASTE_TIMEOUT_MS = 1000;
+// Lets the target process its focus change before the keystroke arrives.
+const PASTE_SETTLE_MS = 60;
 
 const BLUR_EFFECT_NAME = 'askoala-background-blur';
 // Validated in P0 against GNOME 48 (docs/p0-spike-report.md section 6).
@@ -54,6 +73,21 @@ const INTERFACE_XML = `
       <arg name="blur" type="b" direction="in"/>
       <arg name="success" type="b" direction="out"/>
     </method>
+    <method name="WatchClipboard">
+      <arg name="success" type="b" direction="out"/>
+    </method>
+    <method name="GetPasteTarget">
+      <arg name="app_name" type="s" direction="out"/>
+    </method>
+    <method name="Paste">
+      <arg name="text" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <signal name="ClipboardChanged">
+      <arg name="text" type="s"/>
+      <arg name="source_app" type="s"/>
+      <arg name="secret" type="b"/>
+    </signal>
   </interface>
 </node>`;
 
@@ -68,6 +102,17 @@ export default class AskoalaExtension extends Extension {
         this._restartSourceId = 0;
         // MetaWindow -> signal handler ids still waiting to fire.
         this._pendingWindows = new Map();
+        // Unique bus name of the daemon receiving clipboard changes.
+        this._clipboardWatcher = null;
+        this._clipboardWatchId = 0;
+        // Last focused window that is not Askoala's: the paste target.
+        this._previousWindow = null;
+        this._previousUnmanagedId = 0;
+        this._pasteSourceId = 0;
+        this._clipboard = St.Clipboard.get_default();
+        this._virtualKeyboard = Clutter.get_default_backend()
+            .get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
 
         this._dbus = Gio.DBusExportedObject.wrapJSObject(INTERFACE_XML, this);
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
@@ -83,6 +128,19 @@ export default class AskoalaExtension extends Extension {
             'window-created',
             (_display, metaWindow) => this._onWindowCreated(metaWindow)
         );
+        this._focusWindowId = global.display.connect(
+            'notify::focus-window',
+            () => this._onFocusWindowChanged()
+        );
+        this._onFocusWindowChanged();
+        this._selection = global.display.get_selection();
+        this._ownerChangedId = this._selection.connect(
+            'owner-changed',
+            (_selection, selectionType) => {
+                if (selectionType === Meta.SelectionType.SELECTION_CLIPBOARD)
+                    this._onClipboardChanged();
+            }
+        );
 
         // Login startup: the supervised daemon replaces any instance that D-Bus
         // or systemd activated before the extension was ready.
@@ -91,6 +149,22 @@ export default class AskoalaExtension extends Extension {
 
     disable() {
         this._stopLauncher();
+
+        if (this._ownerChangedId)
+            this._selection.disconnect(this._ownerChangedId);
+        this._ownerChangedId = 0;
+        this._selection = null;
+        this._unwatchClipboard();
+        if (this._focusWindowId)
+            global.display.disconnect(this._focusWindowId);
+        this._focusWindowId = 0;
+        this._setPreviousWindow(null);
+        if (this._pasteSourceId)
+            GLib.source_remove(this._pasteSourceId);
+        this._pasteSourceId = 0;
+        this._virtualKeyboard?.run_dispose();
+        this._virtualKeyboard = null;
+        this._clipboard = null;
 
         if (this._windowCreatedId)
             global.display.disconnect(this._windowCreatedId);
@@ -171,6 +245,152 @@ export default class AskoalaExtension extends Extension {
                 this._syncBlur(actor);
         }
         return true;
+    }
+
+    // Only the daemon this extension started may receive clipboard contents;
+    // they go to its unique name rather than being broadcast on the bus.
+    WatchClipboardAsync(_params, invocation) {
+        const sender = invocation.get_sender();
+        const expected = this._subprocess?.get_identifier();
+        if (!expected) {
+            invocation.return_value(new GLib.Variant('(b)', [false]));
+            return;
+        }
+        Gio.DBus.session.call(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+            'GetConnectionUnixProcessID', new GLib.Variant('(s)', [sender]),
+            new GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, -1, null,
+            (connection, result) => {
+                let allowed = false;
+                try {
+                    const [pid] = connection.call_finish(result).deepUnpack();
+                    allowed = String(pid) === expected;
+                } catch (error) {
+                    console.warn(`Askoala: cannot identify clipboard watcher: ${error.message}`);
+                }
+                if (allowed)
+                    this._watchClipboard(sender);
+                else
+                    console.warn(`Askoala: refused clipboard watcher ${sender}`);
+                invocation.return_value(new GLib.Variant('(b)', [allowed]));
+            });
+    }
+
+    // Name of the app a paste would go to, or "" when there is none.
+    GetPasteTarget() {
+        const target = this._previousWindow;
+        if (!target)
+            return '';
+        const app = Shell.WindowTracker.get_default().get_window_app(target);
+        return app?.get_name() ?? target.get_title() ?? '';
+    }
+
+    // Puts `text` on the clipboard (and the primary selection, which some
+    // terminals paste on Shift+Insert), focuses the window that was active
+    // before Askoala and presses Shift+Insert once it has focus. Returns
+    // "scheduled", or "copied" when there is no window to paste into.
+    Paste(text) {
+        this._clipboard.set_text(St.ClipboardType.CLIPBOARD, text);
+        this._clipboard.set_text(St.ClipboardType.PRIMARY, text);
+        const target = this._previousWindow;
+        if (!target)
+            return 'copied';
+        target.activate(global.display.get_current_time_roundtrip());
+
+        if (this._pasteSourceId)
+            GLib.source_remove(this._pasteSourceId);
+        const deadline = GLib.get_monotonic_time() + PASTE_TIMEOUT_MS * 1000;
+        this._pasteSourceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PASTE_POLL_MS, () => {
+            if (global.display.focus_window !== target) {
+                if (GLib.get_monotonic_time() < deadline)
+                    return GLib.SOURCE_CONTINUE;
+                console.warn('Askoala: paste target did not take focus; text left on the clipboard');
+                this._pasteSourceId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            this._pasteSourceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PASTE_SETTLE_MS, () => {
+                this._pasteSourceId = 0;
+                if (global.display.focus_window === target)
+                    this._pressShiftInsert();
+                return GLib.SOURCE_REMOVE;
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+        return 'scheduled';
+    }
+
+    _pressShiftInsert() {
+        const time = GLib.get_monotonic_time();
+        const press = (key, state) => this._virtualKeyboard.notify_keyval(time, key, state);
+        press(Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
+        press(Clutter.KEY_Insert, Clutter.KeyState.PRESSED);
+        press(Clutter.KEY_Insert, Clutter.KeyState.RELEASED);
+        press(Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
+    }
+
+    _watchClipboard(sender) {
+        this._unwatchClipboard();
+        this._clipboardWatcher = sender;
+        this._clipboardWatchId = Gio.bus_watch_name_on_connection(
+            Gio.DBus.session, sender, Gio.BusNameWatcherFlags.NONE, null,
+            () => this._unwatchClipboard());
+    }
+
+    _unwatchClipboard() {
+        if (this._clipboardWatchId)
+            Gio.bus_unwatch_name(this._clipboardWatchId);
+        this._clipboardWatchId = 0;
+        this._clipboardWatcher = null;
+    }
+
+    _onClipboardChanged() {
+        const watcher = this._clipboardWatcher;
+        if (!watcher)
+            return;
+        const mimeTypes = this._selection.get_mimetypes(Meta.SelectionType.SELECTION_CLIPBOARD);
+        const secret = mimeTypes.includes(SECRET_MIME_TYPE);
+        const focused = global.display.focus_window;
+        const app = focused ? Shell.WindowTracker.get_default().get_window_app(focused) : null;
+        // Windows without a desktop file get a placeholder id `window:<n>`.
+        const appId = app?.get_id();
+        const source = appId && !appId.startsWith('window:')
+            ? appId
+            : focused?.get_wm_class() ?? '';
+        this._clipboard.get_text(St.ClipboardType.CLIPBOARD, (_clipboard, text) => {
+            if (!text || this._clipboardWatcher !== watcher || text.length > MAX_CLIPBOARD_BYTES)
+                return;
+            // Secrets are reported without their text so they are never stored.
+            Gio.DBus.session.emit_signal(
+                watcher, OBJECT_PATH, BUS_NAME, 'ClipboardChanged',
+                new GLib.Variant('(ssb)', [secret ? '' : text, source, secret]));
+        });
+    }
+
+    _isAskoalaWindow(metaWindow) {
+        return Boolean(this._waylandClient?.owns_window(metaWindow)) ||
+            (this._styledAppId !== null && this._matches(metaWindow, this._styledAppId));
+    }
+
+    _onFocusWindowChanged() {
+        const focused = global.display.focus_window;
+        if (focused && !this._isAskoalaWindow(focused) &&
+            focused.get_window_type() === Meta.WindowType.NORMAL)
+            this._setPreviousWindow(focused);
+    }
+
+    _setPreviousWindow(metaWindow) {
+        if (this._previousWindow === metaWindow)
+            return;
+        if (this._previousUnmanagedId)
+            this._previousWindow.disconnect(this._previousUnmanagedId);
+        this._previousUnmanagedId = 0;
+        this._previousWindow = metaWindow;
+        if (metaWindow) {
+            this._previousUnmanagedId = metaWindow.connect('unmanaged', () => {
+                this._previousUnmanagedId = 0;
+                this._previousWindow = null;
+            });
+        }
     }
 
     _onWindowCreated(metaWindow) {
