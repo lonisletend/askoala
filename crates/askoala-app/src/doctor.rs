@@ -98,7 +98,7 @@ pub(crate) fn run() -> Result<()> {
         "window.hide_on_focus_loss={}",
         config.window.hide_on_focus_loss
     );
-    print_plugins(&paths);
+    print_plugins(&paths, &config.plugins);
     print_path("config", &paths.config_dir);
     print_path("state", &paths.state_dir);
     print_path("cache", &paths.cache_dir);
@@ -178,7 +178,22 @@ fn daemon_owner() -> (String, String) {
     (pid.to_string(), supervisor.to_owned())
 }
 
-fn print_plugins(paths: &AppPaths) {
+fn print_plugins(paths: &AppPaths, plugins: &askoala_core::PluginsConfig) {
+    let sandbox = crate::plugins::sandbox_config(plugins);
+    println!(
+        "plugins.sandbox={}",
+        askoala_plugin_runtime::sandbox::state(&sandbox).describe()
+    );
+    println!(
+        "plugins.limits=MemoryMax={} TasksMax={}",
+        if sandbox.memory_max.is_empty() {
+            "none"
+        } else {
+            &sandbox.memory_max
+        },
+        sandbox.tasks_max
+    );
+
     let discovery = askoala_plugin_runtime::discover(
         &askoala_plugin_runtime::search_roots(&paths.data_dir),
         &[

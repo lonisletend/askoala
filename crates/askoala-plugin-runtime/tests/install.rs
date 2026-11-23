@@ -252,6 +252,10 @@ fn host(work: &Path, system: &Path) -> PluginHost {
     let config = RuntimeConfig {
         host_version: "test".to_owned(),
         data_dir: work.join("data"),
+        sandbox: askoala_plugin_runtime::SandboxConfig {
+            enabled: false,
+            ..Default::default()
+        },
     };
     let roots = vec![
         (work.join("data/plugins"), Source::User),

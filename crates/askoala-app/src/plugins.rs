@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use askoala_clip_stack::{ClipConfig, ClipStack, Limits, Paster};
 use askoala_core::{
-    AppPaths, AppearanceMode, ClipboardConfig,
+    AppConfig, AppPaths, AppearanceMode, ClipboardConfig, PluginsConfig,
     provider::{CommandInfo, Provider, ProviderSet},
 };
 use askoala_launch::{AppActivator, LaunchConfig, LaunchProvider};
@@ -17,7 +17,7 @@ use askoala_platform_linux::{
     CLIPBOARD_CAPABILITY, GnomeExtension, PASTE_CAPABILITY, WINDOW_STYLE_CAPABILITY,
 };
 use askoala_plugin_manager::PluginManager;
-use askoala_plugin_runtime::{PluginHost, RuntimeConfig};
+use askoala_plugin_runtime::{PluginHost, RuntimeConfig, SandboxConfig};
 use askoala_ui::ShortcutsProvider;
 use clap::Subcommand;
 use tracing::info;
@@ -38,10 +38,11 @@ impl Catalog {
     pub(crate) fn new(
         paths: &AppPaths,
         clipboard: &ClipboardConfig,
+        plugins: &PluginsConfig,
         platform: Platform,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let host = Arc::new(host(paths));
+        let host = Arc::new(host(paths, plugins));
         let clip_stack = Arc::new(
             ClipStack::new(
                 &paths.state_dir.join("clipboard.sqlite"),
@@ -66,9 +67,10 @@ impl Catalog {
         builtin_infos.extend(others.iter().map(|provider| provider.info()));
         let watched = Arc::clone(&clip_stack);
         let appearance = platform.appearance;
+        let sandbox = sandbox_config(plugins);
         let manager: Arc<dyn Provider> = Arc::new(
             PluginManager::new(Arc::clone(&host), builtin_infos, on_change).with_integrations(
-                Arc::new(move || integration_status(appearance, watched.is_watching())),
+                Arc::new(move || integration_status(appearance, &sandbox, watched.is_watching())),
             ),
         );
         let mut builtins = vec![manager];
@@ -132,7 +134,11 @@ pub(crate) struct Platform {
 }
 
 /// Rows for the plugin manager's "Desktop Integration" entry.
-fn integration_status(appearance: AppearanceMode, watching: bool) -> Vec<(String, String)> {
+fn integration_status(
+    appearance: AppearanceMode,
+    sandbox: &SandboxConfig,
+    watching: bool,
+) -> Vec<(String, String)> {
     let extension = GnomeExtension::connect();
     let has = |capability: &str| {
         extension
@@ -169,6 +175,10 @@ fn integration_status(appearance: AppearanceMode, watching: bool) -> Vec<(String
             },
         ),
         row(
+            "Plugin sandbox",
+            &askoala_plugin_runtime::sandbox::state(sandbox).describe(),
+        ),
+        row(
             "Blur",
             &match (appearance.wants_blur(), has(WINDOW_STYLE_CAPABILITY)) {
                 (false, _) => format!("off (appearance.mode = {})", appearance.as_str()),
@@ -202,10 +212,20 @@ fn reserved() -> Vec<String> {
     reserved
 }
 
-fn host(paths: &AppPaths) -> PluginHost {
+pub(crate) fn sandbox_config(plugins: &PluginsConfig) -> SandboxConfig {
+    SandboxConfig {
+        allow_unsandboxed: plugins.allow_unsandboxed,
+        memory_max: plugins.memory_max.clone(),
+        tasks_max: plugins.tasks_max,
+        enabled: true,
+    }
+}
+
+fn host(paths: &AppPaths, plugins: &PluginsConfig) -> PluginHost {
     let config = RuntimeConfig {
         host_version: env!("CARGO_PKG_VERSION").to_owned(),
         data_dir: paths.data_dir.clone(),
+        sandbox: sandbox_config(plugins),
     };
     PluginHost::new(config, reserved(), &paths.database_file())
 }
@@ -238,7 +258,8 @@ pub(crate) enum PluginCommand {
 
 pub(crate) fn run(command: PluginCommand) -> Result<()> {
     let paths = AppPaths::discover().context("failed to initialize XDG paths")?;
-    let host = host(&paths);
+    let (config, _) = AppConfig::load_or_default(&paths);
+    let host = host(&paths, &config.plugins);
     match command {
         PluginCommand::List => {
             for status in host.statuses() {

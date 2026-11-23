@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -37,7 +37,10 @@ use askoala_protocol::{
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::storage::PluginStorage;
+use crate::{
+    sandbox::{self, SandboxConfig},
+    storage::PluginStorage,
+};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,6 +57,7 @@ pub struct RuntimeConfig {
     pub host_version: String,
     /// `$XDG_DATA_HOME/askoala`; plugin storage lives below it.
     pub data_dir: PathBuf,
+    pub sandbox: SandboxConfig,
 }
 
 pub struct ExternalPlugin {
@@ -363,14 +367,18 @@ impl Inner {
     }
 
     fn start(this: &Arc<Self>) -> Result<Arc<Connection>, String> {
-        let mut child = Command::new(&this.executable)
-            .current_dir(&this.dir)
-            .env("ASKOALA_PLUGIN_ID", &this.manifest.id)
+        let mut command = sandbox::command(
+            &this.config.sandbox,
+            &this.manifest.id,
+            &this.dir,
+            &this.executable,
+            &this.granted,
+        )?;
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| error.to_string())?;
+            .stderr(Stdio::piped());
+        let mut child = sandbox::spawn(command).map_err(|error| error.to_string())?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {

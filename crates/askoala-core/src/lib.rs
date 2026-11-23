@@ -5,12 +5,14 @@ mod paths;
 pub mod provider;
 pub mod router;
 pub mod session;
+pub mod sqlite;
 mod state;
 pub use askoala_protocol::view;
 
 pub use command::{CommandRequest, WindowAction};
 pub use config::{
-    AppConfig, AppearanceConfig, AppearanceMode, ClipboardConfig, ConfigError, WindowConfig,
+    AppConfig, AppearanceConfig, AppearanceMode, ClipboardConfig, ConfigError, PluginsConfig,
+    WindowConfig,
 };
 pub use database::{Database, SCHEMA_VERSION};
 pub use paths::AppPaths;

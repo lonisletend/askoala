@@ -11,6 +11,30 @@ pub struct AppConfig {
     pub window: WindowConfig,
     pub appearance: AppearanceConfig,
     pub clipboard: ClipboardConfig,
+    pub plugins: PluginsConfig,
+}
+
+/// External plugin isolation and limits, see `docs/design.md` section 11.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Run plugins without bubblewrap when it is unusable. Off by default:
+    /// an unsandboxed plugin can read the whole home directory.
+    pub allow_unsandboxed: bool,
+    /// systemd `MemoryMax` per plugin, e.g. `512M`; empty for no limit.
+    pub memory_max: String,
+    /// systemd `TasksMax` per plugin; 0 for no limit.
+    pub tasks_max: u32,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            allow_unsandboxed: false,
+            memory_max: "512M".to_owned(),
+            tasks_max: 64,
+        }
+    }
 }
 
 /// Clipboard history (`clip-stack`), see `docs/design.md` section 8.2.

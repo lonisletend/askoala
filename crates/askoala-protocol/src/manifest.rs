@@ -14,8 +14,10 @@ pub const MANIFEST_VERSION: u32 = 1;
 pub mod capability {
     /// Plugin-private JSON key-value store.
     pub const STORAGE: &str = "storage";
+    /// Network access from inside the sandbox; not a host call.
+    pub const NETWORK: &str = "network";
 
-    pub const ALL: &[&str] = &[STORAGE];
+    pub const ALL: &[&str] = &[STORAGE, NETWORK];
 }
 
 /// How a command treats the text after its alias.
@@ -199,8 +201,8 @@ capabilities = ["storage"]
             );
         }
         assert_eq!(
-            with(r#"["storage"]"#, r#"["network"]"#),
-            Err(ManifestError::Capability("network".to_owned()))
+            with(r#"["storage"]"#, r#"["filesystem"]"#),
+            Err(ManifestError::Capability("filesystem".to_owned()))
         );
         assert!(matches!(
             with("protocol = 1", "protocol = 1\nextra = 1"),

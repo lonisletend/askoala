@@ -181,6 +181,39 @@ fn main() -> ExitCode {
                         }
                         render(&out, query.query_id, &titles);
                     }
+                    "hog" => {
+                        // Touch memory until the cgroup limit stops us.
+                        let mut chunks: Vec<Vec<u8>> = Vec::new();
+                        loop {
+                            chunks.push(vec![1_u8; 16 * 1024 * 1024]);
+                            std::hint::black_box(&chunks);
+                        }
+                    }
+                    "probe" => {
+                        // What the sandbox lets through: the query names a
+                        // file to read; interfaces show network access.
+                        let read = match std::fs::read(&query.text) {
+                            Ok(_) => "read ok".to_owned(),
+                            Err(error) => format!("read {:?}", error.kind()),
+                        };
+                        let interfaces = std::fs::read_to_string("/proc/net/dev")
+                            .map(|table| {
+                                table
+                                    .lines()
+                                    .skip(2)
+                                    .filter_map(|line| line.split(':').next())
+                                    .map(str::trim)
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default();
+                        let home = std::env::var("HOME").unwrap_or_default();
+                        render(
+                            &out,
+                            query.query_id,
+                            &[read, format!("net {interfaces}"), format!("home {home}")],
+                        );
+                    }
                     _ => render(&out, query.query_id, &[format!("echo {}", query.text)]),
                 }
             }

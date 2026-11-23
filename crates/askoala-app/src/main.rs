@@ -113,6 +113,7 @@ fn run_daemon() -> Result<ExitCode> {
     let catalog = Arc::new(Catalog::new(
         &paths,
         &config.clipboard,
+        &config.plugins,
         Platform {
             activator: Arc::new(ShellActivator),
             paster: Arc::new(ShellPaster),

@@ -58,6 +58,10 @@ fn fixture_with_grants(mode: &str, declared: &[&str], granted: &[&str]) -> Fixtu
     let config = RuntimeConfig {
         host_version: "test".to_owned(),
         data_dir: dir.path().join("data"),
+        sandbox: askoala_plugin_runtime::SandboxConfig {
+            enabled: false,
+            ..Default::default()
+        },
     };
     Fixture {
         plugin: ExternalPlugin::new(
@@ -284,4 +288,133 @@ fn missing_executable_reports_start_failure() {
     std::fs::remove_file(Path::new(fx.dir.path()).join("bin/mock")).unwrap();
     fx.query(1, "x");
     assert!(error(&fx.wait(1)).contains("failed to start"));
+}
+
+/// A plugin directory holding a copy of the mock, so it is visible inside
+/// the sandbox, which hides the build directory.
+fn sandboxed(declared: &[&str]) -> Fixture {
+    sandboxed_with(
+        "probe",
+        declared,
+        askoala_plugin_runtime::SandboxConfig::default(),
+    )
+}
+
+fn sandboxed_with(
+    mode: &str,
+    declared: &[&str],
+    sandbox: askoala_plugin_runtime::SandboxConfig,
+) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_askoala-mock-plugin"),
+        dir.path().join("bin/mock-bin"),
+    )
+    .unwrap();
+    let script = dir.path().join("bin/mock");
+    std::fs::write(&script, format!("#!/bin/sh\nexec ./bin/mock-bin {mode}\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let capabilities = declared
+        .iter()
+        .map(|capability| format!("{capability:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = Manifest::parse(&format!(
+        "manifest_version = 1\nid = \"mock\"\nname = \"Mock\"\nversion = \"1\"\nprotocol = 1\n\
+         entrypoint = \"bin/mock\"\ncapabilities = [{capabilities}]\n"
+    ))
+    .unwrap();
+    let config = RuntimeConfig {
+        host_version: "test".to_owned(),
+        data_dir: dir.path().join("data"),
+        sandbox,
+    };
+    let granted: Vec<String> = declared
+        .iter()
+        .map(|&capability| capability.to_owned())
+        .collect();
+    Fixture {
+        plugin: ExternalPlugin::new(dir.path().to_owned(), manifest, &granted, &config),
+        dir,
+        latest: Arc::new(AtomicU64::new(0)),
+        updates: Arc::default(),
+    }
+}
+
+fn sandbox_usable() -> bool {
+    let usable =
+        askoala_plugin_runtime::sandbox::state(&askoala_plugin_runtime::SandboxConfig::default())
+            == askoala_plugin_runtime::SandboxState::Isolated;
+    if !usable {
+        eprintln!("skipping: bubblewrap is unusable here");
+    }
+    usable
+}
+
+#[test]
+fn sandbox_hides_home_and_network_unless_granted() {
+    if !sandbox_usable() {
+        return;
+    }
+    let home = std::env::var("HOME").unwrap();
+    let secret = Path::new(&home).join(".bashrc");
+    let fx = sandboxed(&[]);
+    fx.query(1, secret.to_str().unwrap());
+    let probe = titles(&fx.wait(1));
+    assert_eq!(probe[0], "read NotFound", "{probe:?}");
+    assert_eq!(probe[1], "net lo", "{probe:?}");
+    assert_eq!(probe[2], "home /tmp", "{probe:?}");
+
+    // Its own files stay readable.
+    let own = fx.dir.path().join("plugin.toml");
+    std::fs::write(&own, "x").unwrap();
+    fx.query(2, own.canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(titles(&fx.wait(2))[0], "read ok");
+
+    let networked = sandboxed(&["network"]);
+    networked.query(1, "/nonexistent");
+    let titles = titles(&networked.wait(1));
+    assert_ne!(
+        titles[1], "net lo",
+        "network capability shares the host network"
+    );
+}
+
+#[test]
+fn memory_limit_stops_a_runaway_plugin() {
+    if !sandbox_usable() {
+        return;
+    }
+    let fx = sandboxed_with(
+        "hog",
+        &[],
+        askoala_plugin_runtime::SandboxConfig {
+            memory_max: "64M".to_owned(),
+            ..Default::default()
+        },
+    );
+    fx.query(1, "x");
+    assert!(error(&fx.wait(1)).contains("exited"));
+    assert_eq!(fx.plugin.health().recent_crashes, 1, "counts as a crash");
+}
+
+/// `--die-with-parent` follows the forking *thread*; the daemon queries
+/// from short-lived threads, which must not take the plugin down.
+#[test]
+fn sandboxed_plugin_outlives_the_thread_that_started_it() {
+    if !sandbox_usable() {
+        return;
+    }
+    let fx = Arc::new(sandboxed(&[]));
+    let starter = Arc::clone(&fx);
+    std::thread::spawn(move || starter.query(1, "/nonexistent"))
+        .join()
+        .unwrap();
+    fx.wait(1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(fx.plugin.pid().is_some(), "still running");
+    fx.query(2, "/nonexistent");
+    fx.wait(2);
+    assert_eq!(fx.plugin.health().recent_crashes, 0);
 }

@@ -1,6 +1,6 @@
-use std::{fs::OpenOptions, path::Path};
+use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use thiserror::Error;
 
 use crate::AppPaths;
@@ -13,11 +13,6 @@ pub struct Database {
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
-    #[error("failed to create database file {path}: {source}")]
-    Create {
-        path: String,
-        source: std::io::Error,
-    },
     #[error("database operation failed: {0}")]
     Sql(#[from] rusqlite::Error),
 }
@@ -30,59 +25,48 @@ impl Database {
     /// Returns an error when the database file cannot be created or `SQLite` fails.
     pub fn open(paths: &AppPaths) -> Result<Self, DatabaseError> {
         let path = paths.database_file();
-        create_private_file(&path)?;
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )?;
-        let mut database = Self { connection };
-        database.migrate()?;
-        Ok(database)
+        let connection = crate::sqlite::open(&path, |connection| migrate(connection, &path))?;
+        Ok(Self { connection })
     }
 
     #[must_use]
     pub fn schema_version(&self) -> u32 {
-        self.connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap_or(0)
-    }
-
-    fn migrate(&mut self) -> Result<(), DatabaseError> {
-        self.connection.pragma_update(None, "journal_mode", "WAL")?;
-        self.connection.pragma_update(None, "foreign_keys", true)?;
-
-        let current = self.schema_version();
-        if current < 1 {
-            let transaction = self.connection.transaction()?;
-            transaction.execute_batch(
-                "CREATE TABLE schema_migrations (\n\
-                    version INTEGER PRIMARY KEY,\n\
-                    applied_at INTEGER NOT NULL DEFAULT (unixepoch())\n\
-                 );\n\
-                 INSERT INTO schema_migrations(version) VALUES (1);\n\
-                 PRAGMA user_version = 1;",
-            )?;
-            transaction.commit()?;
-        }
-        Ok(())
+        schema_version(&self.connection)
     }
 }
 
-fn create_private_file(path: &Path) -> Result<(), DatabaseError> {
-    let mut options = OpenOptions::new();
-    options.create(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+fn schema_version(connection: &Connection) -> u32 {
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap_or(0)
+}
+
+/// Applies pending migrations, each in a transaction. An existing database
+/// is first copied to `<name>.bak-v<version>` so a failed or unwanted
+/// upgrade can be undone by hand.
+fn migrate(connection: &mut Connection, path: &Path) -> rusqlite::Result<()> {
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+
+    let current = schema_version(connection);
+    if current > 0 && current < SCHEMA_VERSION {
+        let backup = format!("{}.bak-v{current}", path.display());
+        let _ = std::fs::remove_file(&backup);
+        connection.execute("VACUUM INTO ?1", [&backup])?;
     }
-    options
-        .open(path)
-        .map(|_| ())
-        .map_err(|source| DatabaseError::Create {
-            path: path.display().to_string(),
-            source,
-        })
+    if current < 1 {
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE schema_migrations (\n\
+                version INTEGER PRIMARY KEY,\n\
+                applied_at INTEGER NOT NULL DEFAULT (unixepoch())\n\
+             );\n\
+             INSERT INTO schema_migrations(version) VALUES (1);\n\
+             PRAGMA user_version = 1;",
+        )?;
+        transaction.commit()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -102,5 +86,23 @@ mod tests {
 
         let second = Database::open(&paths).unwrap();
         assert_eq!(second.schema_version(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn corrupt_state_database_is_replaced_and_kept_aside() {
+        let root = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(root.path()).unwrap();
+        std::fs::write(
+            paths.database_file(),
+            b"definitely not sqlite, just junk bytes",
+        )
+        .unwrap();
+        let database = Database::open(&paths).unwrap();
+        assert_eq!(database.schema_version(), SCHEMA_VERSION);
+        let kept = std::fs::read_dir(&paths.state_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(kept);
     }
 }

@@ -484,7 +484,15 @@ $XDG_RUNTIME_DIR/askoala/
 
 - manifest 声明能力，安装时授权；未授权的 host call 返回结构化错误。
 - 对文件、网络、剪贴板、粘贴、应用启动和通知分别授权。
-- 外部插件通过 `bubblewrap` 按能力隔离；独立进程本身不等于沙箱。
+- 外部插件通过 `bubblewrap` 按能力隔离；独立进程本身不等于沙箱。实现：
+  `--unshare-all`，只读 `/usr`、必要 `/etc` 文件与插件目录，私有 `/tmp`，环境
+  清空后只设 PATH/HOME=/tmp/语言变量；`network` 能力共享网络命名空间。外层
+  `systemd-run --user --scope` 放入 `app-askoala-plugins.slice` 并限制
+  `MemoryMax`（默认 512M，禁用 swap）、`TasksMax`（64）和 `CPUWeight=50`。
+  bubblewrap 不可用时拒绝运行，除非 `[plugins] allow_unsandboxed = true`。
+  插件由常驻线程 spawn，因为 `--die-with-parent` 跟随创建它的线程。
+- 所有 SQLite 文件经 `askoala_core::sqlite::open` 打开：0600、`quick_check`，
+  损坏文件改名为 `.corrupt-<时间>` 后重建；状态库迁移前备份为 `.bak-v<版本>`。
 - 校验包路径穿越、文件 hash、可执行路径、协议版本和宿主版本范围。
 - 插件设置启动超时、请求超时、退避重启和崩溃熔断。
 - 限制 stdout 协议大小；stderr 单独采集，防止日志破坏协议流。

@@ -65,15 +65,15 @@ impl Usage {
     }
 
     fn try_open(database: &Path) -> rusqlite::Result<Self> {
-        let connection = Connection::open(database)?;
-        connection.busy_timeout(std::time::Duration::from_secs(2))?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS launch_usage (
-                 item TEXT NOT NULL,
-                 used_at INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS launch_usage_item ON launch_usage(item);",
-        )?;
+        let connection = askoala_core::sqlite::open(database, |connection| {
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS launch_usage (
+                     item TEXT NOT NULL,
+                     used_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS launch_usage_item ON launch_usage(item);",
+            )
+        })?;
         connection.execute(
             "DELETE FROM launch_usage WHERE used_at < ?1",
             [now() - RETENTION_SECS],

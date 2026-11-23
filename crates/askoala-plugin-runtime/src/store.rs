@@ -1,7 +1,7 @@
 //! Enabled flags and capability grants, kept in the shared state database
 //! (`docs/design.md` section 10).
 
-use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use tracing::warn;
@@ -44,9 +44,8 @@ impl StateStore {
     }
 
     fn try_open(database: &Path) -> rusqlite::Result<Self> {
-        let connection = Connection::open(database)?;
-        connection.busy_timeout(Duration::from_secs(2))?;
-        Self::create(&connection)?;
+        let connection =
+            askoala_core::sqlite::open(database, |connection| Self::create(connection))?;
         Ok(Self {
             connection: Mutex::new(connection),
         })

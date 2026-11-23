@@ -1,8 +1,7 @@
 //! Text history in its own private `SQLite` file (`docs/design.md` 8.2).
 
 use std::{
-    fs::OpenOptions,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{Mutex, MutexGuard},
     time::Duration,
@@ -49,16 +48,11 @@ impl History {
     ///
     /// Returns the `SQLite` or I/O error.
     pub fn open(path: &Path, limits: Limits) -> rusqlite::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        // Files from older runs or other tools may be wider.
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        drop(file);
-        let connection = Connection::open(path)?;
+        let connection = askoala_core::sqlite::open(path, |connection| {
+            // Files from older runs or other tools may be wider.
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            Self::create(connection)
+        })?;
         Self::with_connection(connection, limits)
     }
 
@@ -71,6 +65,14 @@ impl History {
 
     fn with_connection(connection: Connection, limits: Limits) -> rusqlite::Result<Self> {
         connection.busy_timeout(Duration::from_secs(2))?;
+        Self::create(&connection)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+            limits,
+        })
+    }
+
+    fn create(connection: &Connection) -> rusqlite::Result<()> {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS clips (
@@ -88,11 +90,7 @@ impl History {
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );",
-        )?;
-        Ok(Self {
-            connection: Mutex::new(connection),
-            limits,
-        })
+        )
     }
 
     fn connection(&self) -> MutexGuard<'_, Connection> {
