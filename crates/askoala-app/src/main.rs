@@ -3,6 +3,7 @@ mod cli;
 mod dbus;
 mod doctor;
 mod plugins;
+mod themes;
 
 use std::{
     cell::RefCell,
@@ -112,6 +113,10 @@ fn run_daemon() -> Result<ExitCode> {
     };
 
     let (broker, mut events) = CommandBroker::new();
+    let redraw = broker.clone();
+    let theme_state = themes::ThemeState::new(&paths, &config.appearance.theme, move || {
+        redraw.notify(DaemonEvent::ThemeChanged);
+    });
     let changed = broker.clone();
     let catalog = Arc::new(Catalog::new(
         &paths,
@@ -121,6 +126,7 @@ fn run_daemon() -> Result<ExitCode> {
             activator: Arc::new(ShellActivator),
             paster: Arc::new(ShellPaster),
             opener: Arc::new(ShellOpener),
+            themes: Arc::clone(&theme_state),
             appearance: config.appearance.mode,
         },
         Arc::new(move || changed.notify(DaemonEvent::PluginsChanged)),
@@ -134,15 +140,20 @@ fn run_daemon() -> Result<ExitCode> {
     dbus::start_server(options.supervised, broker.clone())?;
     let watcher = broker.clone();
     watch_extension(move || watcher.notify(DaemonEvent::ExtensionAppeared));
-    askoala_platform_linux::watch_high_contrast(|enabled| {
-        info!(enabled, "high contrast setting");
-        askoala_ui::set_high_contrast(enabled);
-    });
+    let contrast = Arc::clone(&theme_state);
+    askoala_platform_linux::watch_high_contrast(move |enabled| contrast.set_high_contrast(enabled));
+    let style = Arc::clone(&theme_state);
+    askoala_platform_linux::watch_dark_style(move |dark| style.set_prefers_dark(dark));
     info!(supervised = options.supervised, "daemon ready");
 
     Application::new().run(move |cx: &mut App| {
         askoala_ui::init(cx);
-        let daemon = Rc::new(RefCell::new(Daemon::new(options, catalog, clipboard)));
+        let daemon = Rc::new(RefCell::new(Daemon::new(
+            options,
+            catalog,
+            clipboard,
+            theme_state,
+        )));
         Daemon::attach_extension(&daemon, cx);
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
@@ -151,6 +162,7 @@ fn run_daemon() -> Result<ExitCode> {
                     DaemonEvent::Command(command) => Daemon::handle(&daemon, command, cx),
                     DaemonEvent::ExtensionAppeared => Daemon::attach_extension(&daemon, cx),
                     DaemonEvent::PluginsChanged => daemon.borrow_mut().reload_plugins(),
+                    DaemonEvent::ThemeChanged => cx.refresh_windows(),
                 });
                 if handled.is_err() {
                     break;
@@ -183,6 +195,7 @@ struct Daemon {
     catalog: Arc<Catalog>,
     /// Receives copies from the extension; `None` when recording is off.
     clipboard: Option<ClipboardWatch>,
+    themes: Arc<themes::ThemeState>,
 }
 
 struct OpenWindow {
@@ -205,6 +218,7 @@ impl Daemon {
         options: DaemonOptions,
         catalog: Arc<Catalog>,
         clipboard: Option<ClipboardWatch>,
+        themes: Arc<themes::ThemeState>,
     ) -> Self {
         Self {
             options,
@@ -215,6 +229,7 @@ impl Daemon {
             providers: catalog.provider_set(),
             catalog,
             clipboard,
+            themes,
         }
     }
 
@@ -278,13 +293,17 @@ impl Daemon {
     fn open(daemon: &SharedDaemon, request: &CommandRequest, cx: &mut App) -> Result<()> {
         let (window_options, query) = {
             let daemon = daemon.borrow();
+            // Picks up edits to custom theme files.
+            daemon.themes.apply();
             // The footer is the one place a user always sees.
             let backend = if daemon.options.config_invalid {
-                "config.toml is invalid, using defaults; run askoala doctor"
+                "config.toml is invalid, using defaults; run askoala doctor".to_owned()
+            } else if let Some(error) = daemon.themes.error() {
+                format!("Theme problem, using a fallback: {error}")
             } else if daemon.options.supervised {
-                "GNOME extension supervised"
+                "GNOME extension supervised".to_owned()
             } else {
-                "unsupervised"
+                "unsupervised".to_owned()
             };
             (
                 LauncherOptions {

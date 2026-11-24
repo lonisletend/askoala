@@ -63,6 +63,8 @@ pub(crate) enum DaemonEvent {
     ExtensionAppeared,
     /// Plugins were installed, removed or changed state.
     PluginsChanged,
+    /// The active theme changed; open windows redraw.
+    ThemeChanged,
 }
 
 /// Bounded queue from D-Bus and platform threads to the GPUI thread. The GPUI

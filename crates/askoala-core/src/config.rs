@@ -67,10 +67,22 @@ impl Default for ClipboardConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
     pub mode: AppearanceMode,
+    /// `system` (follow GNOME's dark style), `light`, `dark` or the name
+    /// of a file in `$XDG_CONFIG_HOME/askoala/themes/`.
+    pub theme: String,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            mode: AppearanceMode::default(),
+            theme: "system".to_owned(),
+        }
+    }
 }
 
 /// Window background treatment, see `docs/design.md` section 5.2.
@@ -178,6 +190,31 @@ impl AppConfig {
         }
     }
 
+    /// Sets `[appearance] theme` in the config file, keeping everything else
+    /// (comments and unknown keys included) as written.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read or written.
+    pub fn set_theme(paths: &AppPaths, theme: &str) -> Result<(), ConfigError> {
+        let path = paths.config_file();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        };
+        let updated = with_theme(&text, theme);
+        fs::write(&path, updated).map_err(|source| ConfigError::Write {
+            path: path.display().to_string(),
+            source,
+        })
+    }
+
     fn write(&self, path: &Path) -> Result<(), ConfigError> {
         let contents = toml::to_string_pretty(self)?;
         fs::write(path, contents).map_err(|source| ConfigError::Write {
@@ -185,6 +222,38 @@ impl AppConfig {
             source,
         })
     }
+}
+
+/// Replaces or inserts `theme = "<name>"` in the `[appearance]` table.
+fn with_theme(text: &str, theme: &str) -> String {
+    let line = format!("theme = {}", toml::Value::String(theme.to_owned()));
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let header = lines.iter().position(|line| line.trim() == "[appearance]");
+    if let Some(start) = header {
+        let end = lines[start + 1..]
+            .iter()
+            .position(|line| line.trim_start().starts_with('['))
+            .map_or(lines.len(), |offset| start + 1 + offset);
+        let existing = (start + 1..end).find(|&index| {
+            let trimmed = lines[index].trim_start();
+            trimmed
+                .strip_prefix("theme")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        });
+        match existing {
+            Some(index) => lines[index] = line,
+            None => lines.insert(start + 1, line),
+        }
+    } else {
+        if lines.last().is_some_and(|last| !last.is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[appearance]".to_owned());
+        lines.push(line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]
@@ -228,6 +297,30 @@ mod tests {
             std::fs::read_to_string(paths.config_file()).unwrap(),
             "[appearance]\nmode = auto\n"
         );
+    }
+
+    #[test]
+    fn setting_the_theme_keeps_the_rest_of_the_file() {
+        let original =
+            "# mine\n[window]\nhide_on_focus_loss = false\n\n[appearance]\nmode = \"auto\"\n";
+        let updated = with_theme(original, "light");
+        assert_eq!(
+            updated,
+            "# mine\n[window]\nhide_on_focus_loss = false\n\n[appearance]\ntheme = \"light\"\nmode = \"auto\"\n"
+        );
+        let again = with_theme(&updated, "my \"theme\"");
+        let config: AppConfig = toml::from_str(&again).unwrap();
+        assert_eq!(config.appearance.theme, "my \"theme\"");
+        assert!(!config.window.hide_on_focus_loss);
+        let fresh = with_theme("[window]\nrestore_query_seconds = 5", "dark");
+        assert!(
+            toml::from_str::<AppConfig>(&fresh)
+                .unwrap()
+                .appearance
+                .theme
+                == "dark"
+        );
+        assert_eq!(with_theme("", "dark"), "[appearance]\ntheme = \"dark\"\n");
     }
 
     #[test]

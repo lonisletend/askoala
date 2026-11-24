@@ -67,6 +67,7 @@ impl Catalog {
             Arc::clone(&clip_stack) as Arc<dyn Provider>,
             Arc::clone(&quicklinks) as Arc<dyn Provider>,
             Arc::new(ShortcutsProvider),
+            Arc::new(crate::themes::ThemesProvider::new(platform.themes)),
         ];
         others.extend(askoala_fake_providers::providers());
         let mut builtin_infos = vec![askoala_launch::command_info()];
@@ -138,6 +139,7 @@ pub(crate) struct Platform {
     pub activator: Arc<dyn AppActivator>,
     pub paster: Arc<dyn Paster>,
     pub opener: Arc<dyn UriOpener>,
+    pub themes: Arc<crate::themes::ThemeState>,
     pub appearance: AppearanceMode,
 }
 
@@ -218,6 +220,7 @@ fn reserved() -> Vec<String> {
     reserved.push(askoala_ui::SHORTCUTS_COMMAND_ID.to_owned());
     reserved.push(askoala_clip_stack::COMMAND_ID.to_owned());
     reserved.push(askoala_quicklinks::COMMAND_ID.to_owned());
+    reserved.push(crate::themes::COMMAND_ID.to_owned());
     reserved
 }
 

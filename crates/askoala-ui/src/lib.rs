@@ -1,6 +1,7 @@
 mod form;
 mod shortcuts;
 mod text_input;
+pub mod theme;
 
 pub use shortcuts::{COMMAND_ID as SHORTCUTS_COMMAND_ID, ShortcutsProvider};
 
@@ -8,7 +9,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::Instant,
@@ -42,72 +43,7 @@ const HEADER_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 36.0;
 const ROW_HEIGHT: f32 = 44.0;
 const PAGE_ROWS: isize = 8;
-/// Panel opacity over a compositor blur; low enough for the blur to show.
-const BLURRED_PANEL_ALPHA: f32 = 0.55;
-/// Panel opacity without blur; high enough to keep text readable over any
-/// background.
-const TRANSLUCENT_PANEL_ALPHA: f32 = 0.88;
 const ROOT_PLACEHOLDER: &str = "Search applications and commands";
-
-/// GNOME "High Contrast" (`org.gnome.desktop.a11y.interface`), mirrored by
-/// the daemon; read on every frame so an open window follows the switch.
-static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
-
-pub fn set_high_contrast(enabled: bool) {
-    HIGH_CONTRAST.store(enabled, Ordering::Relaxed);
-}
-
-mod theme {
-    use std::sync::atomic::Ordering;
-
-    use gpui::{Hsla, hsla};
-
-    fn high() -> bool {
-        super::HIGH_CONTRAST.load(Ordering::Relaxed)
-    }
-
-    pub fn text() -> Hsla {
-        hsla(0.0, 0.0, if high() { 1.0 } else { 0.95 }, 1.0)
-    }
-    pub fn muted() -> Hsla {
-        hsla(0.0, 0.0, if high() { 0.86 } else { 0.64 }, 1.0)
-    }
-    pub fn accent() -> Hsla {
-        if high() {
-            hsla(0.15, 1.0, 0.62, 1.0)
-        } else {
-            hsla(0.38, 0.60, 0.66, 1.0)
-        }
-    }
-    pub fn danger() -> Hsla {
-        hsla(0.0, 0.70, if high() { 0.78 } else { 0.70 }, 1.0)
-    }
-    pub fn border() -> Hsla {
-        hsla(0.0, 0.0, 1.0, if high() { 0.55 } else { 0.12 })
-    }
-    pub fn frame() -> Hsla {
-        hsla(0.0, 0.0, 1.0, if high() { 0.85 } else { 0.16 })
-    }
-    pub fn selection() -> Hsla {
-        hsla(0.0, 0.0, 1.0, if high() { 0.30 } else { 0.10 })
-    }
-    pub fn overlay() -> Hsla {
-        hsla(
-            0.60,
-            0.10,
-            if high() { 0.04 } else { 0.14 },
-            if high() { 1.0 } else { 0.97 },
-        )
-    }
-    /// High contrast drops translucency entirely.
-    pub fn panel(alpha: f32) -> Hsla {
-        if high() {
-            hsla(0.0, 0.0, 0.0, 1.0)
-        } else {
-            hsla(0.58, 0.08, 0.10, alpha)
-        }
-    }
-}
 
 actions!(
     askoala_launcher,
@@ -175,7 +111,8 @@ pub struct LauncherView {
     list_scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     backend: SharedString,
-    panel_alpha: f32,
+    /// The compositor blurs behind the window.
+    blurred: bool,
     was_active: bool,
     /// Provider actions still running on background threads.
     running_actions: usize,
@@ -277,11 +214,7 @@ impl LauncherView {
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             backend: options.backend.clone(),
-            panel_alpha: if options.blurred {
-                BLURRED_PANEL_ALPHA
-            } else {
-                TRANSLUCENT_PANEL_ALPHA
-            },
+            blurred: options.blurred,
             was_active: false,
             running_actions: 0,
             query_started: Cell::new(None),
@@ -392,7 +325,8 @@ impl LauncherView {
     }
 
     fn open_form(&mut self, command: String, form: Form, cx: &mut Context<Self>) {
-        let page = cx.new(|cx| FormPage::new(form, cx));
+        // The panel border takes one pixel on each side.
+        let page = cx.new(|cx| FormPage::new(form, WINDOW_WIDTH - 2.0, cx));
         let events = cx.subscribe(&page, |view, page, event: &FormEvent, cx| match event {
             FormEvent::Cancel => view.close_form(cx),
             FormEvent::Submit(values) => {
@@ -590,14 +524,15 @@ impl LauncherView {
                 .map(|command| command.name.clone())
         })
         .map(|name| {
+            let colors = &theme::active().colors;
             div()
                 .flex_none()
                 .px_2()
                 .py_0p5()
-                .rounded_sm()
-                .bg(theme::selection())
+                .rounded(px(theme::active().metrics.row_radius - 2.0))
+                .bg(colors.badge)
                 .text_sm()
-                .text_color(theme::accent())
+                .text_color(colors.badge_text)
                 .child(name)
         });
         let main: AnyElement = match form_title {
@@ -630,10 +565,10 @@ impl LauncherView {
     /// layout never shifts.
     fn render_progress(&self) -> impl IntoElement {
         let loading = matches!(self.session.status(), Status::Loading);
-        div().flex_none().h(px(2.0)).w_full().bg(if loading {
-            theme::accent().opacity(0.7)
+        div().flex_none().h(px(1.0)).w_full().bg(if loading {
+            theme::accent().opacity(0.8)
         } else {
-            theme::border()
+            theme::separator()
         })
     }
 
@@ -803,13 +738,13 @@ impl LauncherView {
                 .items_center()
                 .gap_3()
                 .border_t_1()
-                .border_color(theme::border())
+                .border_color(theme::separator())
                 .text_xs()
                 .text_color(theme::muted())
                 .child(div().flex_1())
-                .child(format!("{submit}  ↵"))
-                .child("Next Field  Tab")
-                .child("Back  Esc");
+                .child(hint(&submit, &["↵"]))
+                .child(hint("Next Field", &["Tab"]))
+                .child(hint("Back", &["Esc"]));
         }
         let command = self.session.command();
         let name = command.map_or_else(String::new, |command| command.name.clone());
@@ -840,21 +775,30 @@ impl LauncherView {
             .items_center()
             .gap_3()
             .border_t_1()
-            .border_color(theme::border())
+            .border_color(theme::separator())
             .text_xs()
             .text_color(theme::muted())
-            .child(div().flex_none().text_color(theme::text()).child(name))
+            .child(div().flex_none().text_color(theme::muted()).child(name))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .children(status.map(|(text, color)| div().text_color(color).child(text)))
-                    .when(status_is_none(self), |div| div.child(self.backend.clone())),
+                    .when(status_is_none(self), |div| {
+                        div.text_color(theme::tertiary())
+                            .child(self.backend.clone())
+                    }),
             )
-            .children(primary.map(|title| div().flex_none().child(format!("{title}  ↵"))))
-            .when(has_actions, |div| div.child("Actions  Ctrl+K"))
-            .when(!has_actions, |div| div.child("Shortcuts  Ctrl+/"))
+            .children(primary.map(|title| hint(&title, &["↵"])))
+            .when(has_actions, |footer| {
+                footer
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(theme::separator()))
+                    .child(hint("Actions", &["Ctrl", "K"]))
+            })
+            .when(!has_actions, |footer| {
+                footer.child(hint("Shortcuts", &["Ctrl", "/"]))
+            })
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -865,9 +809,9 @@ impl LauncherView {
                 .absolute()
                 .right(px(12.0))
                 .bottom(px(FOOTER_HEIGHT + 6.0))
-                .w(px(280.0))
-                .p_1()
-                .rounded_md()
+                .w(px(300.0))
+                .p_1p5()
+                .rounded(px(theme::active().metrics.row_radius + 2.0))
                 .border_1()
                 .border_color(theme::border())
                 .bg(theme::overlay())
@@ -878,13 +822,21 @@ impl LauncherView {
                     div()
                         .id(("action", index))
                         .h(px(32.0))
-                        .px_3()
+                        .px_2p5()
                         .flex()
                         .items_center()
-                        .rounded_sm()
+                        .rounded(px(theme::active().metrics.row_radius - 2.0))
                         .text_sm()
+                        .hover(|row| row.bg(theme::hover()))
                         .when(index == cursor, |row| row.bg(theme::selection()))
-                        .child(div().truncate().child(action.title.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(action.title.clone()),
+                        )
+                        .when(index == 0, |row| row.child(keycap("↵")))
                         .on_click(cx.listener(move |view, _, _window, cx| {
                             let effect = view.session.run(&action);
                             view.perform(effect, cx);
@@ -893,6 +845,40 @@ impl LauncherView {
                 .into_any_element(),
         )
     }
+}
+
+/// A key drawn as a small cap, Raycast-style.
+fn keycap(label: &str) -> impl IntoElement + use<> {
+    let colors = &theme::active().colors;
+    div()
+        .flex_none()
+        .min_w(px(18.0))
+        .h(px(18.0))
+        .px_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .bg(colors.keycap)
+        .text_color(colors.keycap_text)
+        .text_xs()
+        .child(label.to_owned())
+}
+
+/// `Title [key] [key]` in the footer.
+fn hint(title: &str, keys: &[&str]) -> impl IntoElement + use<> {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .pr_1()
+                .text_color(theme::muted())
+                .child(title.to_owned()),
+        )
+        .children(keys.iter().map(|key| keycap(key)))
 }
 
 fn status_is_none(view: &LauncherView) -> bool {
@@ -917,19 +903,20 @@ fn centered(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
 fn render_icon(icon: Option<&Icon>) -> AnyElement {
     let frame = div()
         .flex_none()
-        .size(px(28.0))
-        .rounded_md()
+        .size(px(24.0))
+        .rounded(px(6.0))
         .flex()
         .items_center()
         .justify_center()
         .overflow_hidden();
     match icon {
         Some(Icon::File(path)) => frame
-            .child(img(path.clone()).size(px(24.0)))
+            .child(img(path.clone()).size(px(22.0)))
             .into_any_element(),
         Some(Icon::Glyph(glyph)) => frame
             .bg(glyph_tint(glyph))
-            .text_sm()
+            .text_color(gpui::white())
+            .text_xs()
             .child(glyph.clone())
             .into_any_element(),
         None => frame.into_any_element(),
@@ -946,7 +933,7 @@ fn glyph_tint(glyph: &str) -> Hsla {
         reason = "hue only needs coarse precision"
     )]
     let hue = (hash % 360) as f32 / 360.0;
-    hsla(hue, 0.45, 0.45, 0.55)
+    hsla(hue, 0.50, theme::active().metrics.glyph_lightness, 1.0)
 }
 
 fn render_row(
@@ -963,21 +950,33 @@ fn render_row(
         .flex()
         .items_center()
         .gap_3()
-        .rounded_md()
+        .rounded(px(theme::active().metrics.row_radius))
+        .when(!selected, |row| row.hover(|row| row.bg(theme::hover())))
         .when(selected, |row| row.bg(theme::selection()))
         .child(render_icon(item.icon.as_ref()))
+        // Title and subtitle share a line, the subtitle dimmer.
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .child(div().truncate().text_sm().child(item.title.clone()))
+                .items_baseline()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(360.0))
+                        .truncate()
+                        .text_sm()
+                        .child(item.title.clone()),
+                )
                 .children(item.subtitle.clone().map(|subtitle| {
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .truncate()
-                        .text_xs()
-                        .text_color(theme::muted())
+                        .text_sm()
+                        .text_color(theme::tertiary())
                         .child(subtitle)
                 })),
         )
@@ -985,7 +984,7 @@ fn render_row(
             div()
                 .flex_none()
                 .text_xs()
-                .text_color(theme::muted())
+                .text_color(theme::tertiary())
                 .child(accessory.clone())
         }));
     div()
@@ -1040,8 +1039,13 @@ impl Render for LauncherView {
         } else {
             self.render_actions(cx)
         };
+        let theme = theme::active();
+        window.set_rem_size(px(theme.metrics.font_size));
         div()
             .key_context("AskoalaLauncher")
+            .when_some(theme.metrics.font_family.clone(), |root, family| {
+                root.font_family(family)
+            })
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
@@ -1061,10 +1065,10 @@ impl Render for LauncherView {
                     .flex_col()
                     .size_full()
                     .overflow_hidden()
-                    .rounded_md()
+                    .rounded(px(theme.metrics.radius))
                     .border_1()
-                    .border_color(theme::frame())
-                    .bg(theme::panel(self.panel_alpha))
+                    .border_color(theme::border())
+                    .bg(theme.panel(self.blurred))
                     .child(self.render_header(cx))
                     .child(self.render_progress())
                     .child(div().flex_1().min_h_0().child(body))

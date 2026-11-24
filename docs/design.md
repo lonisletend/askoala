@@ -214,6 +214,27 @@ GPUI 0.2.2 在 Linux 上关闭最后一个窗口时停止事件循环。`vendor/
   后回到插件列表）。
 - 插件切换后输入参数是否保留由路由规则和插件 manifest 共同决定。
 
+### 5.4 主题
+
+界面只引用主题里的语义名，不直接写颜色：背景与浮层、三级文字与占位符、强调色及其
+上的文字、危险/成功/警告、边框、分隔线、选中与悬停、光标、文字选区、按键小方块、
+命令标签、输入框底色；尺寸有窗口圆角、行圆角、基础字号（整个界面随之缩放）、
+字体、光标宽度、模糊时与半透明时的面板不透明度、图标色块亮度。
+
+- 内置 Light 与 Dark，风格参考 Raycast：中性灰，选中行只略亮于背景，标题与副标题
+  同行，页脚按键用小方块，1.5 px 闪烁光标，12 px 窗口圆角、8 px 行圆角。
+- `[appearance] theme = "system" | "light" | "dark" | <名字>`，默认 `system`，跟随
+  GNOME 外观（`org.gnome.desktop.interface color-scheme`，`gsettings monitor`
+  监听，已打开窗口立即重绘）。GNOME 高对比度在任何主题上叠加：不透明、强轮廓。
+- 自定义主题：`$XDG_CONFIG_HOME/askoala/themes/<名字>.toml`，`extends` 指定
+  `dark` 或 `light`，`[colors]` 用 `#rrggbb`/`#rrggbbaa`，`[metrics]` 有范围检查；
+  未知键、错误颜色或越界数值使整个文件无效，回退到其 `extends`（或系统选择），并在
+  页脚、Themes 命令和 doctor 中提示。每次呼出重新读取，改文件即生效。
+- 内置 `themes` 命令（别名 `theme`）：列出 System、Dark、Light 与自定义主题及
+  主要颜色；回车应用并写回 `config.toml`（只改 `theme` 一行，保留其余内容），窗口
+  保持打开以便对比；“Create Custom Theme from This”写出带全部设置注释的模板。
+- 插件视图是声明式的，自动跟随主题。
+
 ## 6. 插件系统
 
 ### 6.1 为什么不用动态库

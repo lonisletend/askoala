@@ -11,8 +11,13 @@ askoala-core = { path = "../askoala-core" }
 anyhow.workspace = true
 futures.workspace = true
 gpui.workspace = true
+serde.workspace = true
+toml.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -71,16 +71,20 @@ pub struct FormPage {
     errors: BTreeMap<String, String>,
     submitting: bool,
     scroll: ScrollHandle,
+    /// Width of the page; the launcher window has a fixed size.
+    width: f32,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<FormEvent> for FormPage {}
 
 const LABEL_WIDTH: f32 = 140.0;
+/// Horizontal padding of the form page.
+const PADDING_X: f32 = 24.0;
 const CONTROL_HEIGHT: f32 = 34.0;
 
 impl FormPage {
-    pub fn new(form: Form, cx: &mut Context<Self>) -> Self {
+    pub fn new(form: Form, width: f32, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         let fields = form
             .fields
@@ -124,6 +128,7 @@ impl FormPage {
             errors: BTreeMap::new(),
             submitting: false,
             scroll: ScrollHandle::new(),
+            width,
             _subscriptions: subscriptions,
         }
     }
@@ -326,10 +331,10 @@ impl FormPage {
                 .px_3()
                 .flex()
                 .items_center()
-                .rounded_md()
+                .rounded(px(theme::active().metrics.row_radius - 2.0))
                 .border_1()
                 .border_color(border)
-                .bg(theme::selection().opacity(0.5))
+                .bg(theme::field())
                 .child(content)
         };
         match &self.fields[index] {
@@ -355,7 +360,7 @@ impl FormPage {
                             .border_1()
                             .border_color(border)
                             .when(checked, |box_| {
-                                box_.bg(theme::accent()).text_color(gpui::black())
+                                box_.bg(theme::accent()).text_color(theme::on_accent())
                             })
                             .text_xs()
                             .child(if checked { "✓" } else { "" }),
@@ -412,6 +417,11 @@ impl FormPage {
         }
     }
 
+    /// Fixed widths instead of flex growth: see [`Render::render`].
+    fn control_width(&self) -> f32 {
+        self.width - 2.0 * PADDING_X - LABEL_WIDTH - 16.0
+    }
+
     fn render_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let color: Hsla = if self.form.destructive {
             theme::danger()
@@ -430,9 +440,9 @@ impl FormPage {
             .px_4()
             .flex()
             .items_center()
-            .rounded_md()
+            .rounded(px(theme::active().metrics.row_radius - 2.0))
             .bg(color.opacity(if self.submitting { 0.4 } else { 0.85 }))
-            .text_color(gpui::black())
+            .text_color(theme::on_accent())
             .text_sm()
             .cursor_pointer()
             .child(label)
@@ -454,6 +464,7 @@ impl Focusable for FormPage {
 }
 
 impl Render for FormPage {
+    #[allow(clippy::too_many_lines, reason = "one declarative layout")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focused_index(window, cx);
         let form_error = self.errors.get("").cloned();
@@ -491,8 +502,7 @@ impl Render for FormPage {
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .w(px(self.control_width()))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -521,37 +531,43 @@ impl Render for FormPage {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .px_6()
+            .px(px(PADDING_X))
             .py_5()
-            .flex()
-            .flex_col()
-            .gap_3()
             .track_focus(&self.anchor)
-            .children(self.form.description.clone().map(|description| {
-                div()
-                    .text_sm()
-                    .text_color(theme::muted())
-                    .pb_1()
-                    .child(description)
-            }))
-            .children(form_error.map(|error| {
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(theme::danger().opacity(0.15))
-                    .text_sm()
-                    .text_color(theme::danger())
-                    .child(error)
-            }))
-            .children(rows)
             .child(
+                // A scroll container gives its children an indefinite width,
+                // so percentages inside would collapse to content size.
                 div()
-                    .w_full()
-                    .pt_2()
+                    .w(px(self.width - 2.0 * PADDING_X))
                     .flex()
-                    .justify_end()
-                    .child(self.render_button(cx)),
+                    .flex_col()
+                    .gap_3()
+                    .children(self.form.description.clone().map(|description| {
+                        div()
+                            .text_sm()
+                            .text_color(theme::muted())
+                            .pb_1()
+                            .child(description)
+                    }))
+                    .children(form_error.map(|error| {
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme::danger().opacity(0.15))
+                            .text_sm()
+                            .text_color(theme::danger())
+                            .child(error)
+                    }))
+                    .children(rows)
+                    .child(
+                        div()
+                            .w_full()
+                            .pt_2()
+                            .flex()
+                            .justify_end()
+                            .child(self.render_button(cx)),
+                    ),
             )
     }
 }

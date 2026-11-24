@@ -1,11 +1,14 @@
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, hsla, point, prelude::*, px, relative, rgba, size,
+    ShapedLine, SharedString, Style, Task, TextRun, Timer, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -110,7 +113,14 @@ pub struct TextInput {
     scroll_x: Pixels,
     text_size: Pixels,
     line_height: Pixels,
+    /// Last edit or cursor move; the caret stays solid briefly after it.
+    activity: Instant,
+    /// Painted as focused last frame; only then does the caret blink.
+    focused: bool,
+    _blink: Task<()>,
 }
+
+const BLINK: Duration = Duration::from_millis(530);
 
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
@@ -126,7 +136,27 @@ impl TextInput {
             scroll_x: px(0.0),
             text_size: px(21.0),
             line_height: px(34.0),
+            activity: Instant::now(),
+            focused: false,
+            _blink: cx.spawn(async move |input, cx| {
+                loop {
+                    Timer::after(BLINK).await;
+                    let alive = input.update(cx, |input, cx| {
+                        if input.focused {
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }),
         }
+    }
+
+    fn caret_visible(&self) -> bool {
+        let elapsed = self.activity.elapsed().as_millis();
+        (elapsed / BLINK.as_millis()).is_multiple_of(2)
     }
 
     /// Smaller text for form fields.
@@ -317,12 +347,14 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.activity = Instant::now();
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         cx.notify();
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.activity = Instant::now();
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -427,6 +459,7 @@ impl EntityInputHandler for TextInput {
         let cursor = range.start + new_text.len();
         self.selected_range = cursor..cursor;
         self.marked_range = None;
+        self.activity = Instant::now();
         cx.emit(InputChanged);
         cx.notify();
     }
@@ -552,7 +585,10 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0.0, 0.0, 0.65, 1.0))
+            (
+                input.placeholder.clone(),
+                crate::theme::active().colors.placeholder,
+            )
         } else {
             (content, style.color)
         };
@@ -609,16 +645,22 @@ impl Element for TextElement {
             .min((line.width - width + px(2.0)).max(px(0.0)))
             .max(px(0.0));
         let left = bounds.left() - scroll;
+        let theme = crate::theme::active();
         let (selection, cursor) = if selected_range.is_empty() {
+            // A thin caret a little shorter than the line, like native fields.
+            let height = (bounds.size.height * 0.72).max(px(12.0));
+            let top = bounds.top() + (bounds.size.height - height) / 2.0;
             (
                 None,
-                Some(fill(
-                    Bounds::new(
-                        point(left + cursor_x, bounds.top()),
-                        size(px(2.0), bounds.size.height),
-                    ),
-                    hsla(0.36, 0.7, 0.62, 1.0),
-                )),
+                input.caret_visible().then(|| {
+                    fill(
+                        Bounds::new(
+                            point(left + cursor_x, top),
+                            size(px(theme.metrics.caret_width), height),
+                        ),
+                        theme.colors.caret,
+                    )
+                }),
             )
         } else {
             (
@@ -627,7 +669,7 @@ impl Element for TextElement {
                         point(left + line.x_for_index(selected_range.start), bounds.top()),
                         point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
-                    rgba(0x3a8c_ff55),
+                    theme.colors.text_selection,
                 )),
                 None,
             )
@@ -672,6 +714,7 @@ impl Element for TextElement {
             }
         });
         self.input.update(cx, |input, _| {
+            input.focused = focused;
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
             input.scroll_x = scroll;

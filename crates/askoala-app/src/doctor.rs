@@ -136,6 +136,7 @@ pub(crate) fn run() -> Result<()> {
             .is_some_and(|extension| extension.has_capability(capability))
     };
     println!("appearance.mode={}", config.appearance.mode.as_str());
+    print_theme(&config, &paths);
     println!(
         "appearance.blur={}",
         match (
@@ -215,6 +216,25 @@ fn print_clipboard(
     );
 }
 
+fn print_theme(config: &AppConfig, paths: &AppPaths) {
+    let prefers_dark = command_line(
+        "gsettings",
+        &["get", "org.gnome.desktop.interface", "color-scheme"],
+    )
+    .contains("prefer-dark");
+    let (theme, theme_error) = askoala_ui::theme::resolve(
+        &config.appearance.theme,
+        prefers_dark,
+        &paths.config_dir.join("themes"),
+    );
+    println!(
+        "appearance.theme={} (using {}{})",
+        config.appearance.theme,
+        theme.name,
+        theme_error.map_or_else(String::new, |error| format!("; {}", one_line(&error)))
+    );
+}
+
 fn print_config(paths: &AppPaths, error: Option<&askoala_core::ConfigError>) {
     println!(
         "config.status={}",
@@ -271,6 +291,7 @@ fn print_plugins(paths: &AppPaths, plugins: &askoala_core::PluginsConfig) {
             askoala_ui::SHORTCUTS_COMMAND_ID.to_owned(),
             askoala_clip_stack::COMMAND_ID.to_owned(),
             askoala_quicklinks::COMMAND_ID.to_owned(),
+            crate::themes::COMMAND_ID.to_owned(),
         ],
     );
     println!("plugins.count={}", discovery.plugins.len());

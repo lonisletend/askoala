@@ -258,22 +258,26 @@ fn watch(on_appeared: &impl Fn()) -> Result<(), zbus::Error> {
     Ok(())
 }
 
-/// Calls `on_change` with GNOME's "High Contrast" setting now and whenever
-/// it changes. Uses `gsettings monitor`, so no GIO bindings are needed;
-/// without gsettings the setting is reported as off once.
-pub fn watch_high_contrast(on_change: impl Fn(bool) + Send + 'static) {
-    const SCHEMA: &str = "org.gnome.desktop.a11y.interface";
-    const KEY: &str = "high-contrast";
+/// Calls `on_change` with a GNOME setting's value (as `gsettings get`
+/// prints it, e.g. `true` or `'prefer-dark'`) now and whenever it changes.
+/// Uses `gsettings monitor`, so no GIO bindings are needed; without
+/// gsettings it reports an empty value once.
+pub fn watch_setting(
+    schema: &'static str,
+    key: &'static str,
+    on_change: impl Fn(&str) + Send + 'static,
+) {
     let result = thread::Builder::new()
-        .name("askoala-a11y-watch".to_owned())
+        .name(format!("askoala-watch-{key}"))
         .spawn(move || {
             let current = std::process::Command::new("gsettings")
-                .args(["get", SCHEMA, KEY])
+                .args(["get", schema, key])
                 .output()
-                .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "true");
-            on_change(current);
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .unwrap_or_default();
+            on_change(&current);
             let child = std::process::Command::new("gsettings")
-                .args(["monitor", SCHEMA, KEY])
+                .args(["monitor", schema, key])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -283,19 +287,44 @@ pub fn watch_high_contrast(on_change: impl Fn(bool) + Send + 'static) {
             };
             if let Some(stdout) = child.stdout.take() {
                 use std::io::BufRead as _;
-                // Lines look like "high-contrast: true".
+                // Lines look like "color-scheme: 'prefer-dark'".
                 for line in std::io::BufReader::new(stdout)
                     .lines()
                     .map_while(Result::ok)
                 {
-                    on_change(line.trim_end().ends_with("true"));
+                    let value = line
+                        .split_once(": ")
+                        .map_or(line.as_str(), |(_, value)| value);
+                    on_change(value.trim());
                 }
             }
             let _ = child.wait();
         });
     if let Err(error) = result {
-        warn!(%error, "failed to start the accessibility settings watcher");
+        warn!(%error, key, "failed to start a settings watcher");
     }
+}
+
+/// GNOME's "High Contrast" accessibility setting.
+pub fn watch_high_contrast(on_change: impl Fn(bool) + Send + 'static) {
+    watch_setting(
+        "org.gnome.desktop.a11y.interface",
+        "high-contrast",
+        move |value| {
+            on_change(value == "true");
+        },
+    );
+}
+
+/// GNOME's Appearance → Style; `true` for dark.
+pub fn watch_dark_style(on_change: impl Fn(bool) + Send + 'static) {
+    watch_setting(
+        "org.gnome.desktop.interface",
+        "color-scheme",
+        move |value| {
+            on_change(value.contains("prefer-dark"));
+        },
+    );
 }
 
 /// A copy reported by the extension. Secrets carry no text.
