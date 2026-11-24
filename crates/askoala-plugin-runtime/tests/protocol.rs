@@ -381,7 +381,10 @@ fn sandbox_hides_home_and_network_unless_granted() {
     );
 }
 
+/// Triggers a real cgroup OOM kill, which the kernel logs; run on demand
+/// with `cargo test -- --ignored memory_limit`.
 #[test]
+#[ignore = "triggers a kernel OOM kill in the user session"]
 fn memory_limit_stops_a_runaway_plugin() {
     if !sandbox_usable() {
         return;
