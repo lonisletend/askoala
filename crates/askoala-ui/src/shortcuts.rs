@@ -66,6 +66,8 @@ fn all() -> impl Iterator<Item = &'static Shortcut> {
         .iter()
         .chain(std::iter::once(&crate::LEAVE_COMMAND))
         .chain(crate::text_input::TEXT_SHORTCUTS)
+        .chain(crate::form::FORM_SHORTCUTS)
+        .chain(crate::form::CHOICE_SHORTCUTS)
 }
 
 /// The system-wide hotkey is GNOME's, not ours; listed for discoverability.
@@ -158,11 +160,15 @@ mod tests {
         for shortcut in all() {
             for keys in shortcut.keys {
                 assert!(gpui::Keystroke::parse(keys).is_ok(), "{keys}");
-                let group = if crate::text_input::TEXT_SHORTCUTS
-                    .iter()
-                    .any(|row| std::ptr::eq(row, shortcut))
-                {
+                // Each key context is its own namespace.
+                let within =
+                    |table: &[super::Shortcut]| table.iter().any(|row| std::ptr::eq(row, shortcut));
+                let group = if within(crate::text_input::TEXT_SHORTCUTS) {
                     "text"
+                } else if within(crate::form::FORM_SHORTCUTS) {
+                    "form"
+                } else if within(crate::form::CHOICE_SHORTCUTS) {
+                    "choice"
                 } else {
                     "launcher"
                 };

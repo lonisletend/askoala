@@ -4,12 +4,14 @@
 use std::{process::ExitCode, thread, time::Duration};
 
 use askoala_plugin_sdk::{
-    Host, InvokeOutcome, Plugin, Query,
-    view::{Action, Detail, ListItem, ListView, Status, View},
+    Host, InvokeOutcome, Plugin, Query, SubmitResult,
+    view::{self, Action, Detail, Form, FormField, ListItem, ListView, Status, View},
 };
 use serde_json::json;
 
 const COUNTER: &str = "greetings";
+const GREETING: &str = "greeting";
+const GREETING_FORM: &str = "greeting";
 
 struct Hello;
 
@@ -29,10 +31,17 @@ impl Plugin for Hello {
             text.trim()
         };
         let count = greeting_count(query.host());
+        let greeting = query
+            .host()
+            .storage_get(GREETING)
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "Hello".to_owned());
         let mut items = vec![
             ListItem {
                 id: "greet".to_owned(),
-                title: format!("Hello, {name}!"),
+                title: format!("{greeting}, {name}!"),
                 subtitle: Some(format!("Greeted {count} times; Enter counts one more")),
                 accessories: vec!["storage".to_owned()],
                 detail: Some(Detail {
@@ -46,6 +55,25 @@ impl Plugin for Hello {
                     Action::provider("greet", "Count Greeting"),
                     Action::copy(format!("Hello, {name}!")),
                     Action::provider("reset", "Reset Counter"),
+                    // Forms are declared in the view; the host renders them
+                    // and calls `submit` below.
+                    Action::form(
+                        "change-greeting",
+                        "Change Greeting…",
+                        Form {
+                            id: GREETING_FORM.to_owned(),
+                            title: "Change Greeting".to_owned(),
+                            description: Some("Example form from an external plugin.".to_owned()),
+                            fields: vec![
+                                FormField::text("greeting", "Greeting", greeting.clone())
+                                    .placeholder("Hello")
+                                    .required()
+                                    .info("At most 20 characters."),
+                            ],
+                            submit_title: "Save".to_owned(),
+                            destructive: false,
+                        },
+                    ),
                 ],
                 ..ListItem::default()
             },
@@ -113,6 +141,30 @@ impl Plugin for Hello {
                 InvokeOutcome::KeepOpen
             }
             _ => InvokeOutcome::Close,
+        }
+    }
+
+    fn submit(&self, form_id: &str, values: &view::FormValues, host: &Host) -> SubmitResult {
+        let error = |field: &str, message: &str| SubmitResult {
+            outcome: InvokeOutcome::KeepOpen,
+            errors: [(field.to_owned(), message.to_owned())].into(),
+        };
+        if form_id != GREETING_FORM {
+            return error("", "unknown form");
+        }
+        let greeting = values
+            .get("greeting")
+            .map(view::FieldValue::as_text)
+            .unwrap_or_default();
+        if greeting.chars().count() > 20 {
+            return error("greeting", "Use at most 20 characters");
+        }
+        if let Err(problem) = host.storage_set(GREETING, &json!(greeting)) {
+            return error("", &format!("Cannot save: {problem}"));
+        }
+        SubmitResult {
+            outcome: InvokeOutcome::Refresh,
+            errors: std::collections::BTreeMap::new(),
         }
     }
 }

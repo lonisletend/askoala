@@ -6,6 +6,7 @@ members = [
     "crates/askoala-fake-providers",
     "crates/askoala-launch",
     "crates/askoala-plugin-manager",
+    "crates/askoala-quicklinks",
     "crates/askoala-platform-linux",
     "crates/askoala-plugin-runtime",
     "crates/askoala-plugin-sdk",

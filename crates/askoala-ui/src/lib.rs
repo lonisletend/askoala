@@ -1,3 +1,4 @@
+mod form;
 mod shortcuts;
 mod text_input;
 
@@ -15,9 +16,9 @@ use std::{
 
 use askoala_core::{
     CommandRequest,
-    provider::{ActionOutcome, ProviderSet, QueryContext},
+    provider::{ActionOutcome, FormOutcome, ProviderSet, QueryContext},
     session::{Effect, Session},
-    view::{Action, Detail, DetailView, Icon, ListItem, Status, View, ViewUpdate},
+    view::{Action, Detail, DetailView, Form, Icon, ListItem, Status, View, ViewUpdate},
 };
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
@@ -29,6 +30,7 @@ use gpui::{
 };
 use tracing::{debug, warn};
 
+use form::{FormEvent, FormPage};
 use text_input::{BackspaceOnEmpty, InputChanged, TextInput};
 
 pub const APP_ID: &str = "com.lonestack.askoala";
@@ -149,8 +151,20 @@ pub struct LauncherOptions {
 enum Incoming {
     Update(ViewUpdate),
     Outcome(ActionOutcome),
+    Submitted(FormOutcome),
 }
 
+/// A form opened by an action; Escape returns to the list.
+struct OpenForm {
+    page: Entity<FormPage>,
+    command: String,
+    _events: Subscription,
+}
+
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent UI flags, not a state machine"
+)]
 pub struct LauncherView {
     input: Entity<TextInput>,
     session: Session,
@@ -173,6 +187,10 @@ pub struct LauncherView {
     /// Focus was lost while an action ran. Opening an app takes focus before
     /// `invoke` returns, so the outcome decides how the window closes.
     focus_lost_during_action: bool,
+    form: Option<OpenForm>,
+    /// Move focus on the next frame: to the form after it opens, back to
+    /// the input after it closes.
+    refocus: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -241,6 +259,7 @@ impl LauncherView {
                         }
                     }
                     Incoming::Outcome(outcome) => view.finish_action(outcome, cx),
+                    Incoming::Submitted(outcome) => view.finish_submit(outcome, cx),
                 });
                 if applied.is_err() {
                     break;
@@ -269,6 +288,8 @@ impl LauncherView {
             opened: Instant::now(),
             painted: false,
             focus_lost_during_action: false,
+            form: None,
+            refocus: false,
             _subscriptions: subscriptions,
         }
     }
@@ -340,6 +361,7 @@ impl LauncherView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 cx.emit(LauncherEvent::ActionDone);
             }
+            Effect::OpenForm { command, form } => self.open_form(command, form, cx),
             Effect::Close => cx.emit(LauncherEvent::Dismissed),
         }
         self.sync_input(cx);
@@ -367,6 +389,62 @@ impl LauncherView {
                 self.perform(effect, cx);
             }
         }
+    }
+
+    fn open_form(&mut self, command: String, form: Form, cx: &mut Context<Self>) {
+        let page = cx.new(|cx| FormPage::new(form, cx));
+        let events = cx.subscribe(&page, |view, page, event: &FormEvent, cx| match event {
+            FormEvent::Cancel => view.close_form(cx),
+            FormEvent::Submit(values) => {
+                let Some(open) = &view.form else { return };
+                let Some(provider) = view.providers.get(&open.command).cloned() else {
+                    return;
+                };
+                let form_id = page.read(cx).id().to_owned();
+                let values = values.clone();
+                let events = view.events.clone();
+                let spawned = thread::Builder::new()
+                    .name(format!("askoala-form-{}", open.command))
+                    .spawn(move || {
+                        let outcome = provider.submit(&form_id, &values);
+                        let _ = events.unbounded_send(Incoming::Submitted(outcome));
+                    });
+                match spawned {
+                    Ok(_) => view.running_actions += 1,
+                    Err(error) => warn!(%error, "failed to submit form"),
+                }
+            }
+        });
+        self.form = Some(OpenForm {
+            page,
+            command,
+            _events: events,
+        });
+        self.refocus = true;
+        cx.notify();
+    }
+
+    fn close_form(&mut self, cx: &mut Context<Self>) {
+        if self.form.take().is_some() {
+            self.refocus = true;
+            cx.notify();
+        }
+    }
+
+    /// Errors keep the form open; otherwise it closes and the outcome runs.
+    fn finish_submit(&mut self, outcome: FormOutcome, cx: &mut Context<Self>) {
+        if outcome.errors.is_empty() {
+            self.close_form(cx);
+            self.finish_action(outcome.outcome, cx);
+            return;
+        }
+        self.running_actions = self.running_actions.saturating_sub(1);
+        if let Some(open) = &self.form {
+            open.page
+                .update(cx, |page, cx| page.show_errors(outcome.errors, cx));
+            self.refocus = true;
+        }
+        cx.notify();
     }
 
     fn spawn_query(&self, command: &str, args: String, query_id: u64) {
@@ -411,18 +489,30 @@ impl LauncherView {
     }
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
         self.move_selection(1, cx);
     }
 
     fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
         self.move_selection(-1, cx);
     }
 
     fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
         self.move_selection(PAGE_ROWS, cx);
     }
 
     fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
         self.move_selection(-PAGE_ROWS, cx);
     }
 
@@ -441,21 +531,33 @@ impl LauncherView {
     }
 
     fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
         let effect = self.session.confirm();
         self.perform(effect, cx);
     }
 
     fn toggle_actions(&mut self, _: &ToggleActions, _: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
         self.session.toggle_actions();
         cx.notify();
     }
 
     fn enter_command(&mut self, _: &EnterCommand, _: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
         let effect = self.session.tab();
         self.perform(effect, cx);
     }
 
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
         let effect = self.session.refresh();
         self.perform(effect, cx);
     }
@@ -470,8 +572,24 @@ impl LauncherView {
         self.perform(effect, cx);
     }
 
-    fn render_header(&self) -> impl IntoElement {
-        let badge = self.session.locked_command().map(|command| {
+    fn render_header(&self, cx: &App) -> impl IntoElement {
+        let form_title = self
+            .form
+            .as_ref()
+            .map(|open| open.page.read(cx).title().to_owned());
+        let command_name = self
+            .session
+            .locked_command()
+            .or_else(|| self.session.command())
+            .map(|command| command.name.clone());
+        let badge = (if form_title.is_some() {
+            command_name
+        } else {
+            self.session
+                .locked_command()
+                .map(|command| command.name.clone())
+        })
+        .map(|name| {
             div()
                 .flex_none()
                 .px_2()
@@ -480,8 +598,22 @@ impl LauncherView {
                 .bg(theme::selection())
                 .text_sm()
                 .text_color(theme::accent())
-                .child(command.name.clone())
+                .child(name)
         });
+        let main: AnyElement = match form_title {
+            Some(title) => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(19.0))
+                .child(title)
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .child(self.input.clone())
+                .into_any_element(),
+        };
         div()
             .flex_none()
             .h(px(HEADER_HEIGHT))
@@ -491,7 +623,7 @@ impl LauncherView {
             .items_center()
             .gap_3()
             .children(badge)
-            .child(div().flex_1().min_w_0().child(self.input.clone()))
+            .child(main)
     }
 
     /// Two-pixel bar under the input; transparent unless loading, so the
@@ -659,7 +791,26 @@ impl LauncherView {
             }))
     }
 
-    fn render_footer(&self) -> impl IntoElement {
+    fn render_footer(&self, cx: &App) -> impl IntoElement {
+        if let Some(open) = &self.form {
+            let submit = open.page.read(cx).submit_title().to_owned();
+            return div()
+                .flex_none()
+                .h(px(FOOTER_HEIGHT))
+                .w_full()
+                .px_4()
+                .flex()
+                .items_center()
+                .gap_3()
+                .border_t_1()
+                .border_color(theme::border())
+                .text_xs()
+                .text_color(theme::muted())
+                .child(div().flex_1())
+                .child(format!("{submit}  ↵"))
+                .child("Next Field  Tab")
+                .child("Back  Esc");
+        }
         let command = self.session.command();
         let name = command.map_or_else(String::new, |command| command.name.clone());
         let status: Option<(String, Hsla)> = match self.session.status() {
@@ -864,7 +1015,13 @@ impl Focusable for LauncherView {
 }
 
 impl Render for LauncherView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus) {
+            match &self.form {
+                Some(open) => open.page.read(cx).focus(window, cx),
+                None => self.input.read(cx).focus(window),
+            }
+        }
         if !self.painted {
             self.painted = true;
             debug!(
@@ -874,8 +1031,15 @@ impl Render for LauncherView {
         }
         // The panel fills the surface: the compositor blurs the whole window, so
         // a transparent margin would show as a square blurred band.
-        let body = self.render_body(cx);
-        let actions = self.render_actions(cx);
+        let body = match &self.form {
+            Some(open) => open.page.clone().into_any_element(),
+            None => self.render_body(cx),
+        };
+        let actions = if self.form.is_some() {
+            None
+        } else {
+            self.render_actions(cx)
+        };
         div()
             .key_context("AskoalaLauncher")
             .on_action(cx.listener(Self::dismiss))
@@ -901,10 +1065,10 @@ impl Render for LauncherView {
                     .border_1()
                     .border_color(theme::frame())
                     .bg(theme::panel(self.panel_alpha))
-                    .child(self.render_header())
+                    .child(self.render_header(cx))
                     .child(self.render_progress())
                     .child(div().flex_1().min_h_0().child(body))
-                    .child(self.render_footer())
+                    .child(self.render_footer(cx))
                     .children(actions),
             )
     }
@@ -933,6 +1097,7 @@ pub(crate) static LEAVE_COMMAND: shortcuts::Shortcut = shortcuts::Shortcut {
 /// Registers UI key bindings; call once before opening the launcher window.
 pub fn init(cx: &mut App) {
     text_input::bind_keys(cx);
+    form::bind_keys(cx);
     cx.bind_keys(launcher_bindings());
 }
 

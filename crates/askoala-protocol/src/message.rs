@@ -13,6 +13,8 @@ pub mod method {
     pub const QUERY: &str = "query";
     pub const CANCEL: &str = "cancel";
     pub const INVOKE: &str = "invoke";
+    /// Host → plugin request: a form was submitted.
+    pub const SUBMIT: &str = "submit";
     pub const SHUTDOWN: &str = "shutdown";
     pub const RENDER: &str = "render";
     pub const HOST_CALL: &str = "host/call";
@@ -231,6 +233,21 @@ pub enum InvokeOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvokeResult {
     pub outcome: InvokeOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitParams {
+    pub form_id: String,
+    pub values: crate::view::FormValues,
+}
+
+/// Errors by field id keep the form open; the key `""` is a message for
+/// the whole form. Without errors the form closes and `outcome` applies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitResult {
+    pub outcome: InvokeOutcome,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub errors: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

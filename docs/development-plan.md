@@ -307,6 +307,23 @@ cargo test --workspace --all-features
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
 
+### 2026-11-25（Quicklinks 与通用表单）
+
+- 计划外需求：Quicklinks（关键词 → URL，默认浏览器打开），讨论后定为新内置命令
+  加入根搜索，支持 `{query}` 占位符，在启动器内新增/编辑/删除。
+- 完成：协议新增声明式表单（`Form`/`FormField`/`FieldKind`：text、checkbox、
+  select）、动作 `kind = form` 与 `submit` 请求（字段错误保持表单），限制检查
+  覆盖表单；`Provider::submit`、SDK `Plugin::submit`、运行时转发；UI 新增
+  `FormPage`（焦点、Tab 切换、必填检查、错误显示、提交中状态、确认式空表单），
+  输入框支持紧凑尺寸；launch 新增 `RootSource`，与应用索引合并排序；新 crate
+  `askoala-quicklinks`；扩展 v12 新增 `uri-open-v1`（`OpenUri`）；hello 插件加入
+  “Change Greeting…”表单作为第三方示例。
+- 验证：fmt、严格 clippy、118 个测试通过，新增覆盖 URL/关键词校验与编码、手工
+  文件的稳定 id、表单创建/校验失败/编辑/打开/删除、根搜索命中名称与关键词、
+  `docs serde json` 参数条目与编码、根搜索中的表单经 launch 提交、手工改文件后
+  即时生效、外部插件表单提交与字段错误、表单 JSON 形态与限制。
+- 阻塞：扩展 v12 需重新登录；表单样式与交互待实机确认。
+
 ### 2026-11-24（P7 性能测量、诊断导出与可访问性）
 
 - 完成：daemon 与 UI 输出 debug 级延迟日志（请求到窗口打开、查询到最终结果）；

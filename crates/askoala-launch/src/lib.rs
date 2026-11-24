@@ -6,9 +6,11 @@ pub mod icons;
 pub mod index;
 pub mod launcher;
 pub mod scan;
+pub mod source;
 pub mod usage;
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, RwLock,
@@ -19,18 +21,21 @@ use std::{
 };
 
 use askoala_core::{
-    provider::{ActionOutcome, ArgumentMode, CommandInfo, Provider, QueryContext},
-    view::{Action, Icon, ListItem, ListView, Status, View},
+    provider::{ActionOutcome, ArgumentMode, CommandInfo, FormOutcome, Provider, QueryContext},
+    view::{Action, FormValues, Icon, ListItem, ListView, Status, View},
 };
 use notify::{RecursiveMode, Watcher};
 use tracing::{info, warn};
 
-pub use crate::launcher::AppActivator;
 use crate::{
     icons::IconResolver,
     index::{Entry, Index, Target},
     scan::ScanContext,
     usage::Usage,
+};
+pub use crate::{
+    launcher::AppActivator,
+    source::{RootEntry, RootSource},
 };
 
 pub const COMMAND_ID: &str = "launch";
@@ -64,6 +69,15 @@ impl LaunchConfig {
 pub struct LaunchProvider {
     shared: Arc<Shared>,
     activator: Option<Arc<dyn AppActivator>>,
+    sources: Vec<Arc<dyn RootSource>>,
+    /// Index of source entries, rebuilt when a source's version changes.
+    snapshot: Mutex<Option<Arc<SourceSnapshot>>>,
+}
+
+struct SourceSnapshot {
+    versions: Vec<u64>,
+    index: Index,
+    entries: HashMap<String, RootEntry>,
 }
 
 struct Shared {
@@ -113,7 +127,51 @@ impl LaunchProvider {
         Self {
             shared,
             activator: None,
+            sources: Vec::new(),
+            snapshot: Mutex::default(),
         }
+    }
+
+    /// Adds items owned by another command to the root search.
+    #[must_use]
+    pub fn with_source(mut self, source: Arc<dyn RootSource>) -> Self {
+        self.sources.push(source);
+        self
+    }
+
+    fn snapshot(&self) -> Arc<SourceSnapshot> {
+        let versions: Vec<u64> = self.sources.iter().map(|source| source.version()).collect();
+        let mut current = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = current
+            .as_ref()
+            .filter(|snapshot| snapshot.versions == versions)
+        {
+            return Arc::clone(snapshot);
+        }
+        let mut entries = HashMap::new();
+        let mut indexed = Vec::new();
+        for (position, source) in self.sources.iter().enumerate() {
+            for entry in source.entries() {
+                indexed.push(source_entry(&entry, position));
+                entries.insert(entry.key.clone(), entry);
+            }
+        }
+        let snapshot = Arc::new(SourceSnapshot {
+            versions,
+            index: Index::new(indexed),
+            entries,
+        });
+        *current = Some(Arc::clone(&snapshot));
+        snapshot
+    }
+
+    fn source_for(&self, key: &str) -> Option<&Arc<dyn RootSource>> {
+        self.sources
+            .iter()
+            .find(|source| key.starts_with(source.prefix()))
     }
 
     /// Prefer the desktop shell for opening apps, so running ones get focus.
@@ -297,6 +355,30 @@ pub fn command_info() -> CommandInfo {
     }
 }
 
+fn source_entry(entry: &RootEntry, position: usize) -> Entry {
+    Entry {
+        key: entry.key.clone(),
+        name: entry.name.clone(),
+        subtitle: entry.subtitle.clone(),
+        icon: None,
+        glyph: entry.glyph.clone(),
+        terms: entry.terms.clone(),
+        target: Target::Source(position),
+    }
+}
+
+fn root_item(entry: &RootEntry) -> ListItem {
+    ListItem {
+        id: entry.key.clone(),
+        title: entry.name.clone(),
+        subtitle: entry.subtitle.clone(),
+        icon: entry.glyph.clone().map(Icon::Glyph),
+        accessories: vec![entry.accessory.clone()],
+        actions: entry.actions.clone(),
+        ..ListItem::default()
+    }
+}
+
 fn to_item(entry: &Entry) -> ListItem {
     let icon = entry
         .icon
@@ -326,12 +408,22 @@ fn to_item(entry: &Entry) -> ListItem {
             actions: vec![Action::open_command(command)],
             ..ListItem::default()
         },
+        // Resolved through the source snapshot before rendering.
+        Target::Source(_) => ListItem::default(),
     }
 }
 
 impl Provider for LaunchProvider {
     fn info(&self) -> CommandInfo {
         command_info()
+    }
+
+    /// Forms of source entries go back to their source.
+    fn submit(&self, form_id: &str, values: &FormValues) -> FormOutcome {
+        match self.source_for(form_id) {
+            Some(source) => source.submit(form_id, values),
+            None => FormOutcome::error("", "Unknown form"),
+        }
     }
 
     fn query(&self, query: &str, cx: &QueryContext) {
@@ -352,16 +444,32 @@ impl Provider for LaunchProvider {
             .lock()
             .ok()
             .and_then(|error| error.clone());
-        if let (true, Some(error)) = (index.is_empty(), error) {
+        let snapshot = self.snapshot();
+        if let (true, Some(error)) = (index.is_empty() && snapshot.index.is_empty(), error) {
             cx.send(None, Status::Error(error));
             return;
         }
         let frecency = self.shared.usage.scores(usage::now());
-        let items = index
-            .search(query, &frecency)
-            .into_iter()
-            .map(to_item)
+        let mut ranked = index.search_scored(query, &frecency);
+        ranked.extend(snapshot.index.search_scored(query, &frecency));
+        // Stable: within equal scores, apps and commands stay first.
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut items: Vec<ListItem> = self
+            .sources
+            .iter()
+            .flat_map(|source| source.argument_entries(query))
+            .map(|entry| root_item(&entry))
             .collect();
+        items.extend(ranked.into_iter().map(|(_, entry)| {
+            match entry.target {
+                Target::Source(_) => snapshot
+                    .entries
+                    .get(&entry.key)
+                    .map(root_item)
+                    .unwrap_or_default(),
+                _ => to_item(entry),
+            }
+        }));
         cx.send(
             Some(View::List(ListView {
                 items,
@@ -380,6 +488,15 @@ impl Provider for LaunchProvider {
     /// the app itself decides (Chrome opens a window, single-instance GTK apps
     /// present the existing one).
     fn invoke(&self, item_id: &str, action_id: &str) -> ActionOutcome {
+        if let Some(source) = self.source_for(item_id) {
+            let outcome = source.invoke(item_id, action_id);
+            if outcome == ActionOutcome::CloseWindow {
+                self.shared
+                    .usage
+                    .record(&source.usage_key(item_id), usage::now());
+            }
+            return outcome;
+        }
         let new_window = match action_id {
             "open" => false,
             "new-window" => true,

@@ -30,7 +30,21 @@ pub trait AppActivator: Send + Sync {
 ///
 /// Returns a message when neither `systemd-run` nor `gio` could be started.
 pub fn launch(desktop_file: &Path) -> Result<(), String> {
-    let gio: [&OsStr; 3] = ["gio".as_ref(), "launch".as_ref(), desktop_file.as_os_str()];
+    run_gio("launch", desktop_file.as_os_str())
+}
+
+/// Opens a URI with its default handler through `gio open`, in a systemd
+/// scope like [`launch`]. Callers must check the scheme first.
+///
+/// # Errors
+///
+/// Returns a message when neither `systemd-run` nor `gio` could be started.
+pub fn open_uri(uri: &str) -> Result<(), String> {
+    run_gio("open", OsStr::new(uri))
+}
+
+fn run_gio(verb: &str, target: &OsStr) -> Result<(), String> {
+    let gio: [&OsStr; 3] = ["gio".as_ref(), verb.as_ref(), target];
     let scope: Vec<&OsStr> = [
         "systemd-run",
         "--user",
@@ -46,13 +60,16 @@ pub fn launch(desktop_file: &Path) -> Result<(), String> {
     for argv in [scope.as_slice(), &gio] {
         match spawn(argv) {
             Ok(()) => {
-                info!(file = %desktop_file.display(), runner = ?argv[0], "launched application");
+                info!(verb, target = %target.to_string_lossy(), runner = ?argv[0], "started gio");
                 return Ok(());
             }
-            Err(error) => warn!(runner = ?argv[0], %error, "cannot start launcher"),
+            Err(error) => warn!(runner = ?argv[0], %error, "cannot start gio"),
         }
     }
-    Err(format!("cannot launch {}", desktop_file.display()))
+    Err(format!(
+        "cannot run gio {verb} {}",
+        target.to_string_lossy()
+    ))
 }
 
 /// Spawns and reaps in the background; never waits for the application.

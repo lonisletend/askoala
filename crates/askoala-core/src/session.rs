@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::{
     provider::{ArgumentMode, CommandInfo},
     router::Registry,
-    view::{Action, ActionKind, ListItem, Status, View, ViewUpdate},
+    view::{Action, ActionKind, Form, ListItem, Status, View, ViewUpdate},
 };
 
 /// Work the UI must do after a session change.
@@ -27,6 +27,11 @@ pub enum Effect {
         action_id: String,
     },
     CopyText(String),
+    /// Show `form` for `command`; its submit goes to that provider.
+    OpenForm {
+        command: String,
+        form: Form,
+    },
     /// Hide the launcher.
     Close,
 }
@@ -246,6 +251,10 @@ impl Session {
         match &action.kind {
             ActionKind::OpenCommand { command } => self.enter_command(&command.clone(), ""),
             ActionKind::CopyText { text } => Effect::CopyText(text.clone()),
+            ActionKind::Form { form } => Effect::OpenForm {
+                command: self.command.clone(),
+                form: form.clone(),
+            },
             ActionKind::Provider => Effect::RunProviderAction {
                 command: self.command.clone(),
                 item_id: self

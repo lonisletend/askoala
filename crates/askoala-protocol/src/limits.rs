@@ -1,12 +1,14 @@
 //! Protocol limits (`docs/design.md` section 6.3).
 
-use crate::view::{Action, Detail, ListItem, View};
+use crate::view::{Action, ActionKind, Detail, FieldKind, Form, ListItem, View};
 
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LIST_ITEMS: usize = 20_000;
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_ACTIONS: usize = 16;
 pub const MAX_METADATA: usize = 32;
+pub const MAX_FORM_FIELDS: usize = 32;
+pub const MAX_SELECT_OPTIONS: usize = 256;
 
 /// Checks a plugin view against the limits; returns a message for the user.
 ///
@@ -69,7 +71,49 @@ fn actions(actions: &[Action]) -> Result<(), String> {
     }
     actions.iter().try_for_each(|action| {
         text("action id", &action.id)?;
-        text("action title", &action.title)
+        text("action title", &action.title)?;
+        match &action.kind {
+            ActionKind::Form { form } => check_form(form),
+            _ => Ok(()),
+        }
+    })
+}
+
+fn check_form(form: &Form) -> Result<(), String> {
+    text("form id", &form.id)?;
+    text("form title", &form.title)?;
+    text(
+        "form description",
+        form.description.as_deref().unwrap_or_default(),
+    )?;
+    text("submit title", &form.submit_title)?;
+    if form.fields.len() > MAX_FORM_FIELDS {
+        return Err(format!(
+            "{} form fields exceed the limit of {MAX_FORM_FIELDS}",
+            form.fields.len()
+        ));
+    }
+    form.fields.iter().try_for_each(|field| {
+        text("field id", &field.id)?;
+        text("field label", &field.label)?;
+        text("field info", field.info.as_deref().unwrap_or_default())?;
+        match &field.kind {
+            FieldKind::Text { value, placeholder } => {
+                text("field value", value)?;
+                text("field placeholder", placeholder)
+            }
+            FieldKind::Checkbox { .. } => Ok(()),
+            FieldKind::Select { options, value } => {
+                if options.len() > MAX_SELECT_OPTIONS {
+                    return Err(format!("field {} has too many options", field.id));
+                }
+                text("field value", value)?;
+                options.iter().try_for_each(|option| {
+                    text("option value", &option.value)?;
+                    text("option title", &option.title)
+                })
+            }
+        }
     })
 }
 
@@ -115,5 +159,49 @@ mod tests {
             ..ListItem::default()
         };
         assert!(check_view(&list(vec![busy])).is_err());
+    }
+
+    #[test]
+    fn forms_are_checked_inside_actions() {
+        use crate::view::{Form, FormField};
+        let form = |fields| Form {
+            id: "f".to_owned(),
+            fields,
+            ..Form::default()
+        };
+        let ok = ListItem {
+            actions: vec![Action::form(
+                "edit",
+                "Edit",
+                form(vec![FormField::text("a", "A", "")]),
+            )],
+            ..ListItem::default()
+        };
+        assert!(check_view(&list(vec![ok])).is_ok());
+        let crowded = ListItem {
+            actions: vec![Action::form(
+                "edit",
+                "Edit",
+                form(vec![
+                    FormField::text("a", "A", "");
+                    super::MAX_FORM_FIELDS + 1
+                ]),
+            )],
+            ..ListItem::default()
+        };
+        assert!(check_view(&list(vec![crowded])).is_err());
+    }
+
+    #[test]
+    fn form_json_is_flat_and_values_untagged() {
+        use crate::view::{FieldValue, FormField, FormValues};
+        let field = FormField::text("url", "URL", "https://x").required();
+        let json = serde_json::to_value(&field).unwrap();
+        assert_eq!(json["kind"], "text");
+        assert_eq!(json["value"], "https://x");
+        let values: FormValues =
+            serde_json::from_str(r#"{"url":"https://x","open":true}"#).unwrap();
+        assert_eq!(values["url"], FieldValue::Text("https://x".to_owned()));
+        assert!(values["open"].as_bool());
     }
 }

@@ -1,0 +1,22 @@
+[package]
+name = "askoala-quicklinks"
+description = "Built-in quicklinks command: keyword shortcuts to URLs, in the root search"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+askoala-core = { path = "../askoala-core" }
+askoala-launch = { path = "../askoala-launch" }
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

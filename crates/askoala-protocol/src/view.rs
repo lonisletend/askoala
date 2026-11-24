@@ -24,6 +24,8 @@ pub enum ActionKind {
     CopyText { text: String },
     /// Handled by the provider's `invoke`.
     Provider,
+    /// Opens a form; submitting it calls the provider's `submit`.
+    Form { form: Form },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -49,6 +51,15 @@ impl Action {
             id: "copy".to_owned(),
             title: "Copy to Clipboard".to_owned(),
             kind: ActionKind::CopyText { text: text.into() },
+        }
+    }
+
+    #[must_use]
+    pub fn form(id: impl Into<String>, title: impl Into<String>, form: Form) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            kind: ActionKind::Form { form },
         }
     }
 
@@ -104,6 +115,129 @@ pub struct DetailView {
     pub detail: Detail,
     pub actions: Vec<Action>,
 }
+
+/// A form the host renders and validates the basics of (required fields);
+/// the provider checks the rest in `submit`. A form without fields is a
+/// confirmation dialog.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Form {
+    /// Passed back to `submit`; providers encode what the form edits here,
+    /// e.g. `edit:<id>`.
+    pub id: String,
+    pub title: String,
+    /// Shown above the fields.
+    pub description: Option<String>,
+    pub fields: Vec<FormField>,
+    /// Label of the submit button, e.g. "Save" or "Delete".
+    pub submit_title: String,
+    /// Marks the submit button as destructive.
+    pub destructive: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FormField {
+    pub id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub kind: FieldKind,
+    #[serde(default)]
+    pub required: bool,
+    /// Help shown under the field.
+    #[serde(default)]
+    pub info: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FieldKind {
+    /// Single-line text.
+    Text {
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        placeholder: String,
+    },
+    Checkbox {
+        #[serde(default)]
+        value: bool,
+    },
+    /// One of `options`; `value` is an option's `value`.
+    Select {
+        options: Vec<SelectOption>,
+        #[serde(default)]
+        value: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SelectOption {
+    pub value: String,
+    pub title: String,
+}
+
+impl FormField {
+    #[must_use]
+    pub fn text(id: impl Into<String>, label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: FieldKind::Text {
+                value: value.into(),
+                placeholder: String::new(),
+            },
+            required: false,
+            info: None,
+        }
+    }
+
+    #[must_use]
+    pub fn placeholder(mut self, text: impl Into<String>) -> Self {
+        if let FieldKind::Text { placeholder, .. } = &mut self.kind {
+            *placeholder = text.into();
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    #[must_use]
+    pub fn info(mut self, text: impl Into<String>) -> Self {
+        self.info = Some(text.into());
+        self
+    }
+}
+
+/// What the user entered: text for text and select fields, a bool for
+/// checkboxes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FieldValue {
+    Bool(bool),
+    Text(String),
+}
+
+impl FieldValue {
+    #[must_use]
+    pub fn as_text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Bool(_) => "",
+        }
+    }
+
+    #[must_use]
+    pub fn as_bool(&self) -> bool {
+        matches!(self, Self::Bool(true))
+    }
+}
+
+/// Submitted values by field id.
+pub type FormValues = std::collections::BTreeMap<String, FieldValue>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

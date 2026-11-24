@@ -37,6 +37,8 @@ pub const APP_LAUNCH_CAPABILITY: &str = "app-launch-v1";
 pub const CLIPBOARD_CAPABILITY: &str = "clipboard-v1";
 /// `GetPasteTarget` and `Paste`: paste into the window active before Askoala.
 pub const PASTE_CAPABILITY: &str = "paste-v1";
+/// `OpenUri`: open a link with its default handler and focus.
+pub const URI_OPEN_CAPABILITY: &str = "uri-open-v1";
 /// Environment variable the extension sets on the daemon it supervises.
 pub const SUPERVISOR_ENV: &str = "ASKOALA_SUPERVISOR";
 pub const GNOME_SUPERVISOR: &str = "gnome-shell";
@@ -180,6 +182,15 @@ impl GnomeExtension {
     /// Returns an error when the extension call fails.
     pub fn launch_app(&self, desktop_id: &str, new_window: bool) -> Result<String, PlatformError> {
         self.call("LaunchApp", &(desktop_id, new_window))
+    }
+
+    /// Opens `uri` with its default application; `opened` on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn open_uri(&self, uri: &str) -> Result<String, PlatformError> {
+        self.call("OpenUri", &(uri,))
     }
 
     /// Name of the app [`Self::paste`] would paste into; empty when none.

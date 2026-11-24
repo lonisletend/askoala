@@ -39,12 +39,13 @@ use askoala_protocol::{
     manifest::capability,
     message::{
         CancelParams, HostCallParams, Incoming, InitializeParams, InitializeResult, InvokeParams,
-        InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, method, params,
+        InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, SubmitParams, method,
+        params,
     },
     view::{Status, View},
 };
 pub use askoala_protocol::{
-    message::{InvokeOutcome, RpcError, error_code},
+    message::{InvokeOutcome, RpcError, SubmitResult, error_code},
     view,
 };
 use serde_json::{Value, json};
@@ -61,6 +62,19 @@ pub trait Plugin: Send + Sync + 'static {
     /// Runs an action of kind `provider` from a rendered item.
     fn invoke(&self, _item_id: &str, _action_id: &str, _host: &Host) -> InvokeOutcome {
         InvokeOutcome::Close
+    }
+
+    /// Handles a form opened by an action of kind `form`. Return errors by
+    /// field id (`""` for the whole form) to keep it open.
+    fn submit(&self, _form_id: &str, _values: &view::FormValues, _host: &Host) -> SubmitResult {
+        SubmitResult {
+            outcome: InvokeOutcome::KeepOpen,
+            errors: [(
+                String::new(),
+                "This plugin does not accept forms".to_owned(),
+            )]
+            .into(),
+        }
     }
 }
 
@@ -279,6 +293,17 @@ impl<P: Plugin> Dispatcher<P> {
                         let outcome = plugin.invoke(&invoke.item_id, &invoke.action_id, &host);
                         json!(InvokeResult { outcome })
                     });
+                    output.send(&Message::response(id, result));
+                });
+                return true;
+            }
+            method::SUBMIT => {
+                let plugin = Arc::clone(&self.plugin);
+                let host = self.host.clone();
+                let output = self.output.clone();
+                thread::spawn(move || {
+                    let result = params::<SubmitParams>(value)
+                        .map(|submit| json!(plugin.submit(&submit.form_id, &submit.values, &host)));
                     output.send(&Message::response(id, result));
                 });
                 return true;

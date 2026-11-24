@@ -20,6 +20,7 @@ const CAPABILITIES = [
     'app-launch-v1',
     'clipboard-v1',
     'paste-v1',
+    'uri-open-v1',
 ];
 
 // Password managers (KeePassXC, KDE) mark secrets with this target.
@@ -81,6 +82,10 @@ const INTERFACE_XML = `
     </method>
     <method name="Paste">
       <arg name="text" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="OpenUri">
+      <arg name="uri" type="s" direction="in"/>
       <arg name="result" type="s" direction="out"/>
     </method>
     <signal name="ClipboardChanged">
@@ -237,6 +242,23 @@ export default class AskoalaExtension extends Extension {
         const time = global.display.get_current_time_roundtrip();
         app.activate_full(-1, time);
         return running ? 'activated' : 'launched';
+    }
+
+    // Opens `uri` with its default handler through the Shell's launch
+    // context, so the browser is raised like after a click instead of
+    // showing "is ready". Returns "opened", "locked" or "failed".
+    OpenUri(uri) {
+        if (Main.sessionMode.isLocked)
+            return 'locked';
+        const time = global.display.get_current_time_roundtrip();
+        const context = global.create_app_launch_context(time, -1);
+        try {
+            Gio.AppInfo.launch_default_for_uri(uri, context);
+            return 'opened';
+        } catch (error) {
+            console.warn(`Askoala: cannot open ${uri}: ${error.message}`);
+            return 'failed';
+        }
     }
 
     ConfigureWindows(appId, blur) {

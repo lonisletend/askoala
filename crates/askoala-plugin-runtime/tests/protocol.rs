@@ -421,3 +421,17 @@ fn sandboxed_plugin_outlives_the_thread_that_started_it() {
     fx.wait(2);
     assert_eq!(fx.plugin.health().recent_crashes, 0);
 }
+
+#[test]
+fn forms_are_submitted_to_the_plugin_with_field_errors() {
+    use askoala_core::view::{FieldValue, FormValues};
+    let fx = fixture("normal", &[]);
+    let empty: FormValues = [("name".to_owned(), FieldValue::Text(String::new()))].into();
+    let rejected = fx.plugin.submit("rename", &empty);
+    assert_eq!(rejected.errors["name"], "rename needs a name");
+    assert_eq!(rejected.outcome, ActionOutcome::KeepOpen);
+    let named: FormValues = [("name".to_owned(), FieldValue::Text("x".to_owned()))].into();
+    let accepted = fx.plugin.submit("rename", &named);
+    assert!(accepted.errors.is_empty());
+    assert_eq!(accepted.outcome, ActionOutcome::Refresh);
+}

@@ -108,6 +108,8 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     /// Horizontal scroll that keeps the cursor visible in long input.
     scroll_x: Pixels,
+    text_size: Pixels,
+    line_height: Pixels,
 }
 
 impl TextInput {
@@ -122,7 +124,22 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             scroll_x: px(0.0),
+            text_size: px(21.0),
+            line_height: px(34.0),
         }
+    }
+
+    /// Smaller text for form fields.
+    #[must_use]
+    pub fn compact(mut self) -> Self {
+        self.text_size = px(15.0);
+        self.line_height = px(22.0);
+        self
+    }
+
+    #[must_use]
+    pub fn focus_handle_ref(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -692,8 +709,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::delete_word_right))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .line_height(px(34.0))
-            .text_size(px(21.0))
+            .line_height(self.line_height)
+            .text_size(self.text_size)
             .child(TextElement { input: cx.entity() })
     }
 }

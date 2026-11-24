@@ -275,6 +275,7 @@ capabilities = ["storage"]
 | 宿主 → 插件 | `query` | 通知 | `query_id`、`text`；新查询隐含取消旧查询 |
 | 宿主 → 插件 | `cancel` | 通知 | 显式取消 `query_id` |
 | 宿主 → 插件 | `invoke` | 请求 | `item_id`、`action_id` → `close`/`keep_open`/`refresh`；5 秒超时 |
+| 宿主 → 插件 | `submit` | 请求 | `form_id`、`values` → `outcome` 与按字段 id 的 `errors`；5 秒超时 |
 | 宿主 → 插件 | `shutdown` | 请求 | 正常退出 |
 | 插件 → 宿主 | `render` | 通知 | `query_id`、完整 `view`（可空）、`status`；可多次，最后一次非 loading |
 | 插件 → 宿主 | `host/call` | 请求 | `capability`、`method`、`params` |
@@ -296,6 +297,21 @@ host call 只允许 manifest 声明过的能力，否则返回错误码 `-32001`
 - `ListView`：item ID、图标、标题、副标题、匹配片段、状态和 actions。
 - `DetailView`：标题、元数据、纯文本或受限 Markdown、预览和 actions。
 - `PanelView`：P5 插件管理器用列表加明细栏已能满足，暂不引入。
+- 表单（`Form`）：由动作 `kind = form` 携带，宿主渲染并管理焦点，提交时调用
+  `submit`。内置命令与外部插件共用同一套定义和渲染。
+  - 字段：`text`（单行，可带 `value`/`placeholder`）、`checkbox`、`select`
+    （`options` 为 `value`/`title`）；每个字段有 `label`、`required`、`info`。
+  - 表单：`id`（回传给 `submit`，可编码编辑对象，如 `edit:<id>`）、`title`、
+    `description`、`submit_title`、`destructive`（红色提交按钮）。没有字段的
+    表单即确认对话框。
+  - 提交结果：`errors` 非空时表单保持打开，错误显示在对应字段下，键 `""` 显示在
+    表单顶部；否则表单关闭并执行 `outcome`。宿主先检查必填项。
+  - 布局：标签右对齐在左（140 px），控件在右，帮助与错误在控件下；聚焦控件用强调
+    色边框，出错用危险色；右下角提交按钮。标题栏显示表单标题，页脚显示提交、Tab、
+    Esc 提示。
+  - 键：Tab/Shift+Tab 切换字段，Enter 或 Ctrl+Enter 提交，Esc 返回列表；复选框
+    Space 切换，选择框 ←/→ 切换；都列在 `shortcuts` 中。
+  - 限制：每个表单 32 个字段，每个选择框 256 个选项，文本字段同样 16 KiB。
 - `RenderState`：loading、ready、empty、error、stale。
 - `RefreshPolicy`：manual、interval、source-change。
 
@@ -369,6 +385,26 @@ SDK 提供：
 
 性能目标：常驻唤醒到可输入低于 100 ms；常见规模下查询 P95 低于 50 ms；
 索引刷新不阻塞 UI。
+
+### 8.1.1 quicklinks
+
+内置命令 `quicklinks`（别名 `ql`）。一个链接有名称、可选关键词和 URL：
+
+- 存储：`$XDG_CONFIG_HOME/askoala/quicklinks.toml`（`[[link]]`，含 `id`、`name`、
+  `keyword`、`url`），可手工编辑；每次查询检查修改时间，改动立即生效。文件有错时
+  继续使用上次有效的链接，并在 `ql` 列表顶部提示。保存用临时文件加 rename。
+- 根搜索：链接作为 launch 的 root source 与应用、命令一起排序（名称、关键词、
+  主机名参与匹配，使用频率同样加权）。URL 含 `{query}` 时，输入 `<关键词> <文本>`
+  在最前给出“名称: 文本”，文本经百分号编码后替换占位符。
+- 管理：`ql` 列出全部链接与“Create Quicklink”；动作为打开、复制 URL、编辑
+  （表单）、删除（确认表单）。根搜索中的链接也带这些动作，表单经 launch 转交。
+- 打开：只允许 `https`、`http`、`mailto`（保存与打开时都检查）。有扩展
+  `uri-open-v1` 时经 Shell 的 launch context 打开，浏览器获得焦点；否则
+  `systemd-run --scope gio open`。
+
+launch 的 root source 接口（`askoala_launch::RootSource`）：前缀、版本号、条目、
+按整段输入生成的参数条目、`invoke`、`submit` 与使用记录键。其他内置命令也可用它
+把条目放进根搜索。
 
 ### 8.2 clip-stack
 
@@ -445,7 +481,7 @@ GNOME 完整后端流程：
 - 通过 `com.lonestack.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小
   D-Bus 接口。
 
-协议版本 2，扩展包版本 11：
+协议版本 2，扩展包版本 12：
 
 | 方法 | 签名 | capability |
 | --- | --- | --- |
@@ -456,6 +492,7 @@ GNOME 完整后端流程：
 | `ConfigureWindows` | `(s app_id, b blur) -> b` | `window-style-v1` |
 | `LaunchApp` | `(s desktop_id, b new_window) -> s`，结果为 `activated`/`launched`/`new-window`/`not-found` | `app-launch-v1` |
 | `WatchClipboard` | `() -> b`；只接受扩展自己启动的 daemon（按调用方 PID 核对） | `clipboard-v1` |
+| `OpenUri` | `(s uri) -> s`，`opened`/`locked`/`failed`；用 Shell launch context 打开默认程序 | `uri-open-v1` |
 | 信号 `ClipboardChanged` | `(s text, s source_app, b secret)`，只发给 `WatchClipboard` 的调用方；secret 时 text 为空 | `clipboard-v1` |
 | `GetPasteTarget` | `() -> s`，目标应用名，无目标为空 | `paste-v1` |
 | `Paste` | `(s text) -> s`，`scheduled` 或无目标时 `copied` | `paste-v1` |

@@ -14,7 +14,7 @@ use askoala_protocol::{
     framing::{read_frame, write_frame},
     message::{
         HostCallParams, Incoming, InitializeResult, InvokeOutcome, InvokeResult, Message,
-        PROTOCOL_VERSION, QueryParams, RenderParams, method, params,
+        PROTOCOL_VERSION, QueryParams, RenderParams, SubmitParams, SubmitResult, method, params,
     },
     view::{ListItem, ListView, Status, View},
 };
@@ -109,6 +109,34 @@ fn main() -> ExitCode {
                         })),
                     ),
                 );
+            }
+            Incoming::Request {
+                id,
+                method,
+                params: value,
+            } if method == method::SUBMIT => {
+                // Requires a non-empty "name"; echoes the form id in the error.
+                let submit: SubmitParams = params(value).unwrap();
+                let name = submit
+                    .values
+                    .get("name")
+                    .map(|value| value.as_text().to_owned());
+                let result = if name.as_deref().unwrap_or_default().is_empty() {
+                    SubmitResult {
+                        outcome: InvokeOutcome::KeepOpen,
+                        errors: [(
+                            "name".to_owned(),
+                            format!("{} needs a name", submit.form_id),
+                        )]
+                        .into(),
+                    }
+                } else {
+                    SubmitResult {
+                        outcome: InvokeOutcome::Refresh,
+                        errors: std::collections::BTreeMap::new(),
+                    }
+                };
+                send(&out, &Message::response(id, Ok(json!(result))));
             }
             Incoming::Request { id, .. } => send(&out, &Message::response(id, Ok(Value::Null))),
             Incoming::Notification {

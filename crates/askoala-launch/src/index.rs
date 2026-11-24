@@ -14,6 +14,8 @@ pub enum Target {
     App(PathBuf),
     /// Another Askoala command.
     Command(String),
+    /// Owned by the root source at this position.
+    Source(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,7 +73,7 @@ impl Index {
             .find(|entry| entry.key == key)
             .and_then(|entry| match &entry.target {
                 Target::App(path) => Some(path.clone()),
-                Target::Command(_) => None,
+                Target::Command(_) | Target::Source(_) => None,
             })
     }
 
@@ -80,6 +82,19 @@ impl Index {
     /// order is deterministic.
     #[must_use]
     pub fn search(&self, query: &str, frecency: &HashMap<String, f64>) -> Vec<&Entry> {
+        self.search_scored(query, frecency)
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
+    /// [`Self::search`] with each result's score, for merging indexes.
+    #[must_use]
+    pub fn search_scored(
+        &self,
+        query: &str,
+        frecency: &HashMap<String, f64>,
+    ) -> Vec<(f64, &Entry)> {
         let boost = |entry: &Entry| frecency.get(&entry.key).copied().unwrap_or(0.0);
         let query = query.trim();
         if query.is_empty() {
@@ -94,7 +109,7 @@ impl Index {
             return ranked
                 .into_iter()
                 .take(MAX_RESULTS)
-                .map(|(_, index)| &self.entries[index])
+                .map(|(score, index)| (score, &self.entries[index]))
                 .collect();
         }
 
@@ -118,7 +133,7 @@ impl Index {
         ranked
             .into_iter()
             .take(MAX_RESULTS)
-            .map(|(_, index)| &self.entries[index])
+            .map(|(score, index)| (score, &self.entries[index]))
             .collect()
     }
 }

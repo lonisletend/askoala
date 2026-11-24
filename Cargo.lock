@@ -227,6 +227,7 @@ dependencies = [
  "askoala-platform-linux",
  "askoala-plugin-manager",
  "askoala-plugin-runtime",
+ "askoala-quicklinks",
  "askoala-ui",
  "clap",
  "futures",
@@ -348,6 +349,19 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "toml 1.1.4+spec-1.1.0",
+]
+
+[[package]]
+name = "askoala-quicklinks"
+version = "0.1.0"
+dependencies = [
+ "askoala-core",
+ "askoala-launch",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.18",
+ "toml 1.1.4+spec-1.1.0",
+ "tracing",
 ]
 
 [[package]]

@@ -21,8 +21,8 @@ use std::{
 };
 
 use askoala_core::{
-    provider::{ActionOutcome, CommandInfo, Provider, QueryContext},
-    view::{Icon, Status},
+    provider::{ActionOutcome, CommandInfo, FormOutcome, Provider, QueryContext},
+    view::{FormValues, Icon, Status},
 };
 use askoala_protocol::{
     framing::{FrameError, read_frame, write_frame},
@@ -31,7 +31,7 @@ use askoala_protocol::{
     message::{
         CancelParams, HostCallParams, Incoming, InitializeParams, InitializeResult, InvokeOutcome,
         InvokeParams, InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, RpcError,
-        error_code, method, params,
+        SubmitParams, SubmitResult, error_code, method, params,
     },
 };
 use serde_json::Value;
@@ -281,15 +281,7 @@ impl Provider for ExternalPlugin {
                 .map_err(|error| error.to_string())
         });
         match result {
-            Ok(InvokeResult {
-                outcome: InvokeOutcome::Close,
-            }) => ActionOutcome::CloseWindow,
-            Ok(InvokeResult {
-                outcome: InvokeOutcome::KeepOpen,
-            }) => ActionOutcome::KeepOpen,
-            Ok(InvokeResult {
-                outcome: InvokeOutcome::Refresh,
-            }) => ActionOutcome::Refresh,
+            Ok(InvokeResult { outcome: result }) => outcome(result),
             Err(error) => {
                 warn!(plugin = %self.inner.manifest.id, %error, "plugin action failed");
                 Inner::record_error(
@@ -297,6 +289,42 @@ impl Provider for ExternalPlugin {
                     &format!("action {action_id} failed: {error}"),
                 );
                 ActionOutcome::KeepOpen
+            }
+        }
+    }
+
+    fn submit(&self, form_id: &str, values: &FormValues) -> FormOutcome {
+        let result = Inner::connection(&self.inner, None).and_then(|connection| {
+            connection
+                .request(
+                    method::SUBMIT,
+                    SubmitParams {
+                        form_id: form_id.to_owned(),
+                        values: values.clone(),
+                    },
+                    INVOKE_TIMEOUT,
+                )
+                .and_then(params::<SubmitResult>)
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(result) => FormOutcome {
+                outcome: outcome(result.outcome),
+                errors: result.errors,
+            },
+            Err(error) => {
+                warn!(plugin = %self.inner.manifest.id, %error, "plugin form failed");
+                Inner::record_error(
+                    &mut lock(&self.inner.state),
+                    &format!("form {form_id} failed: {error}"),
+                );
+                FormOutcome::error(
+                    "",
+                    format!(
+                        "{} did not accept the form: {error}",
+                        self.inner.manifest.name
+                    ),
+                )
             }
         }
     }
@@ -642,6 +670,14 @@ impl Connection {
         let mut child = lock(&self.child);
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+fn outcome(outcome: InvokeOutcome) -> ActionOutcome {
+    match outcome {
+        InvokeOutcome::Close => ActionOutcome::CloseWindow,
+        InvokeOutcome::KeepOpen => ActionOutcome::KeepOpen,
+        InvokeOutcome::Refresh => ActionOutcome::Refresh,
     }
 }
 

@@ -21,8 +21,8 @@ use askoala_core::{
 use askoala_launch::AppActivator;
 use askoala_platform_linux::{
     APP_LAUNCH_CAPABILITY, CLIPBOARD_CAPABILITY, ClipboardWatch, GNOME_SUPERVISOR, GnomeExtension,
-    LAUNCHER_SUPERVISOR_CAPABILITY, PASTE_CAPABILITY, SUPERVISOR_ENV, WINDOW_STYLE_CAPABILITY,
-    watch_extension,
+    LAUNCHER_SUPERVISOR_CAPABILITY, PASTE_CAPABILITY, SUPERVISOR_ENV, URI_OPEN_CAPABILITY,
+    WINDOW_STYLE_CAPABILITY, watch_extension,
 };
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
@@ -120,6 +120,7 @@ fn run_daemon() -> Result<ExitCode> {
         Platform {
             activator: Arc::new(ShellActivator),
             paster: Arc::new(ShellPaster),
+            opener: Arc::new(ShellOpener),
             appearance: config.appearance.mode,
         },
         Arc::new(move || changed.notify(DaemonEvent::PluginsChanged)),
@@ -440,6 +441,28 @@ fn start_clipboard_watch(clip_stack: Arc<ClipStack>) -> Option<ClipboardWatch> {
     })
     .inspect_err(|error| warn!(%error, "clipboard watcher unavailable"))
     .ok()
+}
+
+/// Opens links through the GNOME extension (`uri-open-v1`), which focuses
+/// the browser; falls back to `gio open`.
+struct ShellOpener;
+
+impl askoala_quicklinks::UriOpener for ShellOpener {
+    fn open(&self, uri: &str) -> Result<(), String> {
+        let opened = GnomeExtension::connect()
+            .ok()
+            .filter(|extension| extension.has_capability(URI_OPEN_CAPABILITY))
+            .and_then(|extension| {
+                extension
+                    .open_uri(uri)
+                    .inspect_err(|error| warn!(%error, "shell could not open the link"))
+                    .ok()
+            });
+        match opened.as_deref() {
+            Some("opened") => Ok(()),
+            _ => askoala_quicklinks::GioOpener.open(uri),
+        }
+    }
 }
 
 /// Pastes through the GNOME extension when it offers `paste-v1`.

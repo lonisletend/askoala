@@ -270,6 +270,7 @@ fn print_plugins(paths: &AppPaths, plugins: &askoala_core::PluginsConfig) {
             askoala_plugin_manager::COMMAND_ID.to_owned(),
             askoala_ui::SHORTCUTS_COMMAND_ID.to_owned(),
             askoala_clip_stack::COMMAND_ID.to_owned(),
+            askoala_quicklinks::COMMAND_ID.to_owned(),
         ],
     );
     println!("plugins.count={}", discovery.plugins.len());

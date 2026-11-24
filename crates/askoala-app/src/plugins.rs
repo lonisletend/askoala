@@ -18,6 +18,7 @@ use askoala_platform_linux::{
 };
 use askoala_plugin_manager::PluginManager;
 use askoala_plugin_runtime::{PluginHost, RuntimeConfig, SandboxConfig};
+use askoala_quicklinks::{QuickLinks, UriOpener};
 use askoala_ui::ShortcutsProvider;
 use clap::Subcommand;
 use tracing::info;
@@ -58,8 +59,13 @@ impl Catalog {
             )
             .with_paster(platform.paster),
         );
+        let quicklinks = Arc::new(QuickLinks::new(
+            paths.config_dir.join("quicklinks.toml"),
+            platform.opener,
+        ));
         let mut others: Vec<Arc<dyn Provider>> = vec![
             Arc::clone(&clip_stack) as Arc<dyn Provider>,
+            Arc::clone(&quicklinks) as Arc<dyn Provider>,
             Arc::new(ShortcutsProvider),
         ];
         others.extend(askoala_fake_providers::providers());
@@ -81,7 +87,8 @@ impl Catalog {
                 LaunchConfig::from_env(paths.database_file()),
                 commands.clone(),
             )
-            .with_activator(platform.activator),
+            .with_activator(platform.activator)
+            .with_source(quicklinks),
         );
         for status in host.statuses() {
             info!(
@@ -130,6 +137,7 @@ impl Catalog {
 pub(crate) struct Platform {
     pub activator: Arc<dyn AppActivator>,
     pub paster: Arc<dyn Paster>,
+    pub opener: Arc<dyn UriOpener>,
     pub appearance: AppearanceMode,
 }
 
@@ -209,6 +217,7 @@ fn reserved() -> Vec<String> {
     reserved.push(askoala_plugin_manager::COMMAND_ID.to_owned());
     reserved.push(askoala_ui::SHORTCUTS_COMMAND_ID.to_owned());
     reserved.push(askoala_clip_stack::COMMAND_ID.to_owned());
+    reserved.push(askoala_quicklinks::COMMAND_ID.to_owned());
     reserved
 }
 

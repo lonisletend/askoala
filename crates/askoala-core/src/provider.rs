@@ -3,14 +3,17 @@
 //! Built-in commands implement [`Provider`] directly; P3 adapts external
 //! plugin processes to the same trait.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::{
     router::Registry,
-    view::{Icon, Status, View, ViewUpdate},
+    view::{FormValues, Icon, Status, View, ViewUpdate},
 };
 
 pub use askoala_protocol::ArgumentMode;
@@ -43,6 +46,33 @@ pub enum ActionOutcome {
     /// Clear the command's argument, keeping the command, and query again;
     /// e.g. after installing from a typed path.
     ClearArguments,
+}
+
+/// Result of submitting a form. Errors by field id (`""` for the form)
+/// keep it open; otherwise it closes and `outcome` applies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FormOutcome {
+    pub outcome: ActionOutcome,
+    pub errors: BTreeMap<String, String>,
+}
+
+impl FormOutcome {
+    #[must_use]
+    pub fn done(outcome: ActionOutcome) -> Self {
+        Self {
+            outcome,
+            errors: BTreeMap::new(),
+        }
+    }
+
+    /// Keeps the form open with `message` on `field` (`""` for the form).
+    #[must_use]
+    pub fn error(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            outcome: ActionOutcome::KeepOpen,
+            errors: BTreeMap::from([(field.into(), message.into())]),
+        }
+    }
 }
 
 type Sink = Arc<dyn Fn(ViewUpdate) + Send + Sync>;
@@ -106,6 +136,11 @@ pub trait Provider: Send + Sync {
     /// Runs an action of kind `ActionKind::Provider`.
     fn invoke(&self, _item_id: &str, _action_id: &str) -> ActionOutcome {
         ActionOutcome::CloseWindow
+    }
+
+    /// Handles a submitted form from an `ActionKind::Form` action.
+    fn submit(&self, _form_id: &str, _values: &FormValues) -> FormOutcome {
+        FormOutcome::error("", "This command does not accept forms")
     }
 }
 
