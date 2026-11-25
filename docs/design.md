@@ -223,6 +223,8 @@ GPUI 0.2.2 在 Linux 上关闭最后一个窗口时停止事件循环。`vendor/
 
 - 内置 Light 与 Dark，风格参考 Raycast：中性灰，选中行只略亮于背景，标题与副标题
   同行，页脚按键用小方块，1.5 px 闪烁光标，12 px 窗口圆角、8 px 行圆角。
+  开启真实模糊时窗口为直角：GNOME 48 的 `Shell.BlurEffect` 覆盖整个窗口矩形且不能
+  设圆角，圆角之外会露出模糊的矩形；半透明模式保留圆角。
 - `[appearance] theme = "system" | "light" | "dark" | <名字>`，默认 `system`，跟随
   GNOME 外观（`org.gnome.desktop.interface color-scheme`，`gsettings monitor`
   监听，已打开窗口立即重绘）。GNOME 高对比度在任何主题上叠加：不透明、强轮廓。

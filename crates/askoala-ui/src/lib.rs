@@ -1065,7 +1065,14 @@ impl Render for LauncherView {
                     .flex_col()
                     .size_full()
                     .overflow_hidden()
-                    .rounded(px(theme.metrics.radius))
+                    // GNOME 48's blur covers the whole window rectangle and
+                    // cannot be rounded, so rounded corners would show square
+                    // blurred patches; blurred windows stay square.
+                    .rounded(px(if self.blurred {
+                        0.0
+                    } else {
+                        theme.metrics.radius
+                    }))
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme.panel(self.blurred))
