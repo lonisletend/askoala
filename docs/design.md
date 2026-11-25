@@ -368,7 +368,9 @@ SDK 提供：
 - 存储：普通值在 `$XDG_CONFIG_HOME/askoala/plugins/<id>.toml`（可手工编辑，类型
   不符时用默认值）；`secret` 存入系统钥匙串（Secret Service：GNOME Keyring、
   KeePassXC、KWallet），每项一个条目，属性 `application=askoala`、
-  `askoala-plugin`、`askoala-setting`。没有可用钥匙串时拒绝保存，除非开启
+  `askoala-plugin`、`askoala-setting`，标签 `Askoala: <插件> <设置项>`。图形化查看需
+  另装“密码和密钥”（`seahorse`，Fedora 默认未装），或用
+  `secret-tool search --all application askoala`。没有可用钥匙串时拒绝保存，除非开启
   `[plugins] allow_plaintext_secrets`（存入 0600 文件，需确认，doctor 标出）。
   密码字段输入时显示圆点、不可复制；表单从不带回已存的值，留空保留，只输入空格
   清除。密钥不进入日志、诊断导出、明细栏或复制动作。
