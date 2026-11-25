@@ -54,7 +54,68 @@ pub struct Manifest {
     pub icon: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Per-plugin settings the host renders and stores.
+    #[serde(default)]
+    pub settings: Vec<SettingSpec>,
 }
+
+/// One plugin setting, declared as `[[settings]]` in `plugin.toml`.
+/// Unknown keys are ignored here: serde cannot reject them on a struct
+/// with a flattened enum.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SettingSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// The plugin is not queried until required settings have values.
+    #[serde(default)]
+    pub required: bool,
+    #[serde(flatten)]
+    pub kind: SettingKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SettingKind {
+    Text {
+        #[serde(default)]
+        default: String,
+        #[serde(default)]
+        placeholder: String,
+    },
+    /// Kept in the system keyring; never shown, logged or exported.
+    Secret {
+        #[serde(default)]
+        placeholder: String,
+    },
+    Number {
+        #[serde(default)]
+        default: Option<i64>,
+        #[serde(default)]
+        min: Option<i64>,
+        #[serde(default)]
+        max: Option<i64>,
+    },
+    Checkbox {
+        #[serde(default)]
+        default: bool,
+    },
+    Select {
+        options: Vec<SettingOption>,
+        #[serde(default)]
+        default: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingOption {
+    pub value: String,
+    pub title: String,
+}
+
+pub const MAX_SETTINGS: usize = 32;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ManifestError {
@@ -74,6 +135,8 @@ pub enum ManifestError {
     Capability(String),
     #[error("name must not be empty")]
     EmptyName,
+    #[error("setting {id:?}: {problem}")]
+    Setting { id: String, problem: String },
 }
 
 impl Manifest {
@@ -122,12 +185,74 @@ impl Manifest {
         if !inside {
             return Err(ManifestError::Entrypoint(self.entrypoint.clone()));
         }
+        self.validate_settings()?;
         if let Some(unknown) = self
             .capabilities
             .iter()
             .find(|capability| !capability::ALL.contains(&capability.as_str()))
         {
             return Err(ManifestError::Capability(unknown.clone()));
+        }
+        Ok(())
+    }
+}
+
+impl Manifest {
+    fn validate_settings(&self) -> Result<(), ManifestError> {
+        let problem = |id: &str, problem: &str| ManifestError::Setting {
+            id: id.to_owned(),
+            problem: problem.to_owned(),
+        };
+        if self.settings.len() > MAX_SETTINGS {
+            return Err(problem("", &format!("at most {MAX_SETTINGS} settings")));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for setting in &self.settings {
+            let valid_id = !setting.id.is_empty()
+                && setting.id.len() <= 64
+                && setting
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+            if !valid_id {
+                return Err(problem(
+                    &setting.id,
+                    "use lowercase letters, digits and '_'",
+                ));
+            }
+            if !seen.insert(&setting.id) {
+                return Err(problem(&setting.id, "declared twice"));
+            }
+            if setting.title.trim().is_empty() {
+                return Err(problem(&setting.id, "title must not be empty"));
+            }
+            match &setting.kind {
+                SettingKind::Number { default, min, max } => {
+                    if let (Some(min), Some(max)) = (min, max)
+                        && min > max
+                    {
+                        return Err(problem(&setting.id, "min is greater than max"));
+                    }
+                    if let Some(default) = default
+                        && (min.is_some_and(|min| *default < min)
+                            || max.is_some_and(|max| *default > max))
+                    {
+                        return Err(problem(&setting.id, "default is outside min–max"));
+                    }
+                }
+                SettingKind::Select { options, default } => {
+                    if options.is_empty() || options.len() > 256 {
+                        return Err(problem(&setting.id, "needs 1–256 options"));
+                    }
+                    if !default.is_empty() && !options.iter().any(|option| option.value == *default)
+                    {
+                        return Err(problem(&setting.id, "default is not one of the options"));
+                    }
+                }
+                SettingKind::Text { .. }
+                | SettingKind::Secret { .. }
+                | SettingKind::Checkbox { .. } => {}
+            }
         }
         Ok(())
     }
@@ -152,7 +277,7 @@ fn identifier(field: &'static str, value: &str) -> Result<(), ManifestError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArgumentMode, Manifest, ManifestError};
+    use super::{ArgumentMode, Manifest, ManifestError, SettingKind};
 
     const VALID: &str = r#"
 manifest_version = 1
@@ -208,5 +333,31 @@ capabilities = ["storage"]
             with("protocol = 1", "protocol = 1\nextra = 1"),
             Err(ManifestError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn parses_and_checks_settings() {
+        let base = "manifest_version = 1\nid = \"llm\"\nname = \"LLM\"\nversion = \"1\"\nprotocol = 1\nentrypoint = \"bin/llm\"\n";
+        let manifest = Manifest::parse(&format!(
+            "{base}[[settings]]\nid = \"gateway_url\"\ntitle = \"Gateway\"\ntype = \"text\"\ndefault = \"https://x\"\nrequired = true\n\
+             [[settings]]\nid = \"api_key\"\ntitle = \"API Key\"\ntype = \"secret\"\n\
+             [[settings]]\nid = \"model\"\ntitle = \"Model\"\ntype = \"select\"\noptions = [{{ value = \"a\", title = \"A\" }}]\ndefault = \"a\"\n\
+             [[settings]]\nid = \"max_tokens\"\ntitle = \"Max tokens\"\ntype = \"number\"\nmin = 1\nmax = 8192\ndefault = 1024\n"
+        ))
+        .unwrap();
+        assert_eq!(manifest.settings.len(), 4);
+        assert!(matches!(
+            manifest.settings[1].kind,
+            SettingKind::Secret { .. }
+        ));
+        for bad in [
+            "[[settings]]\nid = \"Bad\"\ntitle = \"x\"\ntype = \"text\"\n",
+            "[[settings]]\nid = \"a\"\ntitle = \"x\"\ntype = \"color\"\n",
+            "[[settings]]\nid = \"a\"\ntitle = \"x\"\ntype = \"number\"\nmin = 5\nmax = 1\n",
+            "[[settings]]\nid = \"a\"\ntitle = \"x\"\ntype = \"select\"\noptions = []\n",
+            "[[settings]]\nid = \"a\"\ntitle = \"x\"\ntype = \"text\"\n[[settings]]\nid = \"a\"\ntitle = \"y\"\ntype = \"text\"\n",
+        ] {
+            assert!(Manifest::parse(&format!("{base}{bad}")).is_err(), "{bad}");
+        }
     }
 }

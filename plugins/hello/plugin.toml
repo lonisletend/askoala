@@ -9,3 +9,38 @@ argument_mode = "optional"
 aliases = ["hi"]
 icon = "H"
 capabilities = ["storage"]
+
+# Per-plugin settings, rendered by Askoala ("Plugin Settings…" in the
+# action panel). Secrets go to the system keyring.
+[[settings]]
+id = "name"
+title = "Default Name"
+type = "text"
+default = "world"
+description = "Greeted when you type nothing."
+
+[[settings]]
+id = "style"
+title = "Style"
+type = "select"
+default = "plain"
+options = [
+  { value = "plain", title = "Plain" },
+  { value = "excited", title = "Excited!" },
+]
+
+[[settings]]
+id = "repeat"
+title = "Repeat"
+type = "number"
+default = 1
+min = 1
+max = 5
+
+[[settings]]
+id = "token"
+title = "Demo Token"
+type = "secret"
+required = true
+placeholder = "Any text; shows how secrets are stored"
+description = "Required, so Hello asks for it before its first query."

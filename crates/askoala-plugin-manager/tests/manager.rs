@@ -62,6 +62,8 @@ fn installs_from_a_typed_path_then_manages_the_plugin() {
     let config = RuntimeConfig {
         host_version: "test".to_owned(),
         data_dir: work.path().join("data"),
+        config_dir: work.path().join("config"),
+        secrets: std::sync::Arc::new(askoala_plugin_runtime::settings::MemorySecrets::default()),
         sandbox: askoala_plugin_runtime::SandboxConfig {
             enabled: false,
             ..Default::default()

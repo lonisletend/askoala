@@ -7,7 +7,7 @@
 //! with backoff, and repeated crashes open a circuit breaker.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{BufRead, BufReader},
     path::PathBuf,
     process::{Child, ChildStdin, Stdio},
@@ -22,16 +22,17 @@ use std::{
 
 use askoala_core::{
     provider::{ActionOutcome, CommandInfo, FormOutcome, Provider, QueryContext},
-    view::{FormValues, Icon, Status},
+    view::{Action, Form, FormValues, Icon, ListItem, ListView, Status, View},
 };
 use askoala_protocol::{
     framing::{FrameError, read_frame, write_frame},
+    limits::MAX_ACTIONS,
     limits::check_view,
     manifest::{Manifest, capability},
     message::{
         CancelParams, HostCallParams, Incoming, InitializeParams, InitializeResult, InvokeOutcome,
         InvokeParams, InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, RpcError,
-        SubmitParams, SubmitResult, error_code, method, params,
+        SettingsParams, SubmitParams, SubmitResult, error_code, method, params,
     },
 };
 use serde_json::Value;
@@ -39,6 +40,7 @@ use tracing::{info, warn};
 
 use crate::{
     sandbox::{self, SandboxConfig},
+    settings::{PluginSettings, SETTINGS_ACTION, SETTINGS_FORM, SecretStore},
     storage::PluginStorage,
 };
 
@@ -57,7 +59,11 @@ pub struct RuntimeConfig {
     pub host_version: String,
     /// `$XDG_DATA_HOME/askoala`; plugin storage lives below it.
     pub data_dir: PathBuf,
+    /// `$XDG_CONFIG_HOME/askoala`; plugin settings live below it.
+    pub config_dir: PathBuf,
     pub sandbox: SandboxConfig,
+    /// Where secret plugin settings are kept.
+    pub secrets: Arc<dyn SecretStore>,
 }
 
 pub struct ExternalPlugin {
@@ -72,6 +78,7 @@ struct Inner {
     dir: PathBuf,
     config: RuntimeConfig,
     storage: PluginStorage,
+    settings: PluginSettings,
     state: Mutex<State>,
 }
 
@@ -108,6 +115,8 @@ struct Connection {
     next_id: AtomicU64,
     active: Mutex<Option<QueryContext>>,
     alive: AtomicBool,
+    /// The plugin applies `settings` notifications without a restart.
+    live_settings: AtomicBool,
 }
 
 impl ExternalPlugin {
@@ -131,6 +140,7 @@ impl ExternalPlugin {
                 granted,
                 executable: dir.join(&manifest.entrypoint),
                 storage: PluginStorage::new(&config.data_dir, &manifest.id),
+                settings: PluginSettings::new(&config.config_dir, &manifest.id),
                 dir,
                 manifest,
                 config: config.clone(),
@@ -183,6 +193,81 @@ impl ExternalPlugin {
                 .map(|until| (until - now).as_secs() + 1),
             errors: state.errors.clone(),
         }
+    }
+
+    #[must_use]
+    pub fn has_settings(&self) -> bool {
+        !self.inner.manifest.settings.is_empty()
+    }
+
+    /// The host-rendered form for this plugin's settings.
+    #[must_use]
+    pub fn settings_form(&self) -> Form {
+        self.inner
+            .settings
+            .form(&self.inner.manifest, self.inner.config.secrets.as_ref())
+    }
+
+    /// Titles of required settings that still need a value.
+    #[must_use]
+    pub fn missing_settings(&self) -> Vec<String> {
+        self.inner
+            .settings
+            .missing(&self.inner.manifest, self.inner.config.secrets.as_ref())
+    }
+
+    /// Validates and stores the settings form, then tells the running
+    /// plugin, or restarts it when it cannot apply them live.
+    ///
+    /// # Errors
+    ///
+    /// Returns messages by field id.
+    pub fn save_settings(&self, values: &FormValues) -> Result<(), BTreeMap<String, String>> {
+        let inner = &self.inner;
+        inner
+            .settings
+            .submit(&inner.manifest, values, inner.config.secrets.as_ref())?;
+        info!(plugin = %inner.manifest.id, "plugin settings saved");
+        let connection = lock(&inner.state)
+            .connection
+            .clone()
+            .filter(|connection| connection.alive.load(Ordering::Acquire));
+        match connection {
+            Some(connection) if connection.live_settings.load(Ordering::Acquire) => {
+                connection.notify(
+                    method::SETTINGS,
+                    SettingsParams {
+                        settings: inner
+                            .settings
+                            .values(&inner.manifest, inner.config.secrets.as_ref()),
+                    },
+                );
+            }
+            Some(_) => self.restart(),
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Asks for required settings instead of querying the plugin.
+    fn setup_view(&self, missing: &[String]) -> View {
+        let name = &self.inner.manifest.name;
+        View::List(ListView {
+            items: vec![ListItem {
+                id: SETTINGS_ACTION.to_owned(),
+                title: format!("Set up {name}"),
+                subtitle: Some(format!("Needs {}", missing.join(", "))),
+                icon: Some(Icon::Glyph("⚙".to_owned())),
+                actions: vec![Action::form(
+                    SETTINGS_ACTION,
+                    "Open Settings",
+                    self.settings_form(),
+                )],
+                ..ListItem::default()
+            }],
+            empty_text: None,
+            show_detail: false,
+        })
     }
 
     /// Stops the process and clears backoff and the circuit breaker; the
@@ -241,6 +326,12 @@ impl Provider for ExternalPlugin {
     }
 
     fn query(&self, text: &str, cx: &QueryContext) {
+        // Required settings come first; the plugin is not asked until then.
+        let missing = self.missing_settings();
+        if !missing.is_empty() {
+            cx.send(Some(self.setup_view(&missing)), Status::Ready);
+            return;
+        }
         let connection = match Inner::connection(&self.inner, Some(cx)) {
             Ok(connection) => connection,
             Err(message) => {
@@ -294,6 +385,15 @@ impl Provider for ExternalPlugin {
     }
 
     fn submit(&self, form_id: &str, values: &FormValues) -> FormOutcome {
+        if form_id == SETTINGS_FORM {
+            return match self.save_settings(values) {
+                Ok(()) => FormOutcome::done(ActionOutcome::Refresh),
+                Err(errors) => FormOutcome {
+                    outcome: ActionOutcome::KeepOpen,
+                    errors,
+                },
+            };
+        }
         let result = Inner::connection(&self.inner, None).and_then(|connection| {
             connection
                 .request(
@@ -434,6 +534,7 @@ impl Inner {
             next_id: AtomicU64::new(1),
             active: Mutex::default(),
             alive: AtomicBool::new(true),
+            live_settings: AtomicBool::new(false),
         });
         let reader_connection = Arc::clone(&connection);
         let reader_inner = Arc::clone(this);
@@ -451,12 +552,20 @@ impl Inner {
                     host_version: this.config.host_version.clone(),
                     command_id: id,
                     capabilities: granted,
+                    settings: this
+                        .settings
+                        .values(&this.manifest, this.config.secrets.as_ref()),
                 },
                 INITIALIZE_TIMEOUT,
             )
             .and_then(params::<InitializeResult>);
         match result {
-            Ok(init) if init.protocol_version == PROTOCOL_VERSION => Ok(connection),
+            Ok(init) if init.protocol_version == PROTOCOL_VERSION => {
+                connection
+                    .live_settings
+                    .store(init.live_settings, Ordering::Release);
+                Ok(connection)
+            }
             Ok(init) => {
                 connection.terminate();
                 Err(format!(
@@ -503,7 +612,10 @@ impl Inner {
                     return;
                 };
                 match render.view.as_ref().map(check_view).transpose() {
-                    Ok(_) => cx.send(render.view, render.status),
+                    Ok(_) => cx.send(
+                        render.view.map(|view| self.with_settings_action(view)),
+                        render.status,
+                    ),
                     Err(limit) => cx.send(
                         None,
                         Status::Error(format!(
@@ -584,6 +696,33 @@ impl Inner {
             Self::record_error(&mut state, &format!("{} {reason}", self.manifest.name));
             Self::record_crash(&self.manifest.id, &mut state);
         }
+    }
+
+    fn with_settings_action(&self, mut view: View) -> View {
+        if self.manifest.settings.is_empty() {
+            return view;
+        }
+        let action = || {
+            Action::form(
+                SETTINGS_ACTION,
+                "Plugin Settings…",
+                self.settings
+                    .form(&self.manifest, self.config.secrets.as_ref()),
+            )
+        };
+        let add = |actions: &mut Vec<Action>| {
+            if actions.len() < MAX_ACTIONS && !actions.iter().any(|a| a.id == SETTINGS_ACTION) {
+                actions.push(action());
+            }
+        };
+        match &mut view {
+            View::List(list) => list
+                .items
+                .iter_mut()
+                .for_each(|item| add(&mut item.actions)),
+            View::Detail(detail) => add(&mut detail.actions),
+        }
+        view
     }
 
     fn record_error(state: &mut State, message: &str) {

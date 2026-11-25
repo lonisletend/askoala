@@ -24,7 +24,11 @@ impl Plugin for WordCount {
             .flatten()
             .and_then(|value| value.as_u64())
             .unwrap_or(0);
-        let summary = format!("{words} words, {characters} characters");
+        let mut summary = format!("{words} words, {characters} characters");
+        // An optional setting from plugin.toml.
+        if query.host().setting("count_lines") == Some(json!(true)) {
+            summary.push_str(&format!(", {} lines", text.lines().count()));
+        }
         let item = ListItem {
             id: "count".to_owned(),
             title: summary.clone(),

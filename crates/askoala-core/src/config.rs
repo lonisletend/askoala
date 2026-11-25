@@ -25,6 +25,9 @@ pub struct PluginsConfig {
     pub memory_max: String,
     /// systemd `TasksMax` per plugin; 0 for no limit.
     pub tasks_max: u32,
+    /// Keep secret plugin settings in a 0600 file when no keyring is
+    /// available. Off by default: such secrets are stored unencrypted.
+    pub allow_plaintext_secrets: bool,
 }
 
 impl Default for PluginsConfig {
@@ -33,6 +36,7 @@ impl Default for PluginsConfig {
             allow_unsandboxed: false,
             memory_max: "512M".to_owned(),
             tasks_max: 64,
+            allow_plaintext_secrets: false,
         }
     }
 }

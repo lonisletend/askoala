@@ -113,12 +113,16 @@ pub struct TextInput {
     scroll_x: Pixels,
     text_size: Pixels,
     line_height: Pixels,
+    masked: bool,
     /// Last edit or cursor move; the caret stays solid briefly after it.
     activity: Instant,
     /// Painted as focused last frame; only then does the caret blink.
     focused: bool,
     _blink: Task<()>,
 }
+
+/// Drawn instead of each character of a masked input.
+const MASK: char = '•';
 
 const BLINK: Duration = Duration::from_millis(530);
 
@@ -136,6 +140,7 @@ impl TextInput {
             scroll_x: px(0.0),
             text_size: px(21.0),
             line_height: px(34.0),
+            masked: false,
             activity: Instant::now(),
             focused: false,
             _blink: cx.spawn(async move |input, cx| {
@@ -157,6 +162,38 @@ impl TextInput {
     fn caret_visible(&self) -> bool {
         let elapsed = self.activity.elapsed().as_millis();
         (elapsed / BLINK.as_millis()).is_multiple_of(2)
+    }
+
+    /// Shows every character as a dot and refuses to copy, for secrets.
+    #[must_use]
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    /// Byte offset in what is drawn for byte offset `offset` of the content.
+    fn display_offset(&self, offset: usize) -> usize {
+        if self.masked {
+            self.content[..offset.min(self.content.len())]
+                .chars()
+                .count()
+                * MASK.len_utf8()
+        } else {
+            offset
+        }
+    }
+
+    /// Content byte offset for a byte offset in what is drawn.
+    fn content_offset(&self, display: usize) -> usize {
+        if self.masked {
+            let chars = display / MASK.len_utf8();
+            self.content
+                .char_indices()
+                .nth(chars)
+                .map_or(self.content.len(), |(offset, _)| offset)
+        } else {
+            display
+        }
     }
 
     /// Smaller text for form fields.
@@ -328,7 +365,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_owned(),
             ));
@@ -336,7 +373,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masked {
             self.copy(&Copy, window, cx);
             self.replace_text_in_range(None, "", window, cx);
         }
@@ -502,8 +539,14 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         let left = bounds.left() - self.scroll_x;
         Some(Bounds::from_corners(
-            point(left + layout.x_for_index(range.start), bounds.top()),
-            point(left + layout.x_for_index(range.end), bounds.bottom()),
+            point(
+                left + layout.x_for_index(self.display_offset(range.start)),
+                bounds.top(),
+            ),
+            point(
+                left + layout.x_for_index(self.display_offset(range.end)),
+                bounds.bottom(),
+            ),
         ))
     }
 
@@ -515,8 +558,8 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let layout = self.last_layout.as_ref()?;
-        let utf8_index = layout.index_for_x(line_point.x + self.scroll_x)?;
-        Some(self.offset_to_utf16(utf8_index))
+        let drawn = layout.index_for_x(line_point.x + self.scroll_x)?;
+        Some(self.offset_to_utf16(self.content_offset(drawn)))
     }
 }
 
@@ -570,6 +613,7 @@ impl Element for TextElement {
         (window.request_layout(style, [], cx), ())
     }
 
+    #[allow(clippy::too_many_lines, reason = "one text layout pass")]
     fn prepaint(
         &mut self,
         _: Option<&GlobalElementId>,
@@ -589,9 +633,20 @@ impl Element for TextElement {
                 input.placeholder.clone(),
                 crate::theme::active().colors.placeholder,
             )
+        } else if input.masked {
+            let dots: String = std::iter::repeat_n(MASK, content.chars().count()).collect();
+            (dots.into(), style.color)
         } else {
             (content, style.color)
         };
+        // Offsets below are in the drawn text.
+        let cursor = input.display_offset(cursor);
+        let selected_range =
+            input.display_offset(selected_range.start)..input.display_offset(selected_range.end);
+        let marked = input
+            .marked_range
+            .as_ref()
+            .map(|range| input.display_offset(range.start)..input.display_offset(range.end));
 
         let run = TextRun {
             len: display_text.len(),
@@ -601,7 +656,7 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+        let runs = if let Some(marked_range) = marked.as_ref() {
             vec![
                 TextRun {
                     len: marked_range.start,

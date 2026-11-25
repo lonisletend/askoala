@@ -6,6 +6,7 @@
 //! Alt+Tab (only for a daemon it spawned), centering it, and background blur.
 
 pub mod hotkey;
+pub mod keyring;
 
 use std::{
     sync::{Arc, Mutex},

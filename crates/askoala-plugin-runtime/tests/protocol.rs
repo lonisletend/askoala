@@ -58,6 +58,8 @@ fn fixture_with_grants(mode: &str, declared: &[&str], granted: &[&str]) -> Fixtu
     let config = RuntimeConfig {
         host_version: "test".to_owned(),
         data_dir: dir.path().join("data"),
+        config_dir: dir.path().join("config"),
+        secrets: std::sync::Arc::new(askoala_plugin_runtime::settings::MemorySecrets::default()),
         sandbox: askoala_plugin_runtime::SandboxConfig {
             enabled: false,
             ..Default::default()
@@ -328,6 +330,8 @@ fn sandboxed_with(
     let config = RuntimeConfig {
         host_version: "test".to_owned(),
         data_dir: dir.path().join("data"),
+        config_dir: dir.path().join("config"),
+        secrets: std::sync::Arc::new(askoala_plugin_runtime::settings::MemorySecrets::default()),
         sandbox,
     };
     let granted: Vec<String> = declared
@@ -434,4 +438,93 @@ fn forms_are_submitted_to_the_plugin_with_field_errors() {
     let accepted = fx.plugin.submit("rename", &named);
     assert!(accepted.errors.is_empty());
     assert_eq!(accepted.outcome, ActionOutcome::Refresh);
+}
+
+fn settings_fixture(mode: &str) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    let script = dir.path().join("bin/mock");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec '{}' {mode}\n",
+            env!("CARGO_BIN_EXE_askoala-mock-plugin")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = Manifest::parse(
+        "manifest_version = 1\nid = \"mock\"\nname = \"Mock\"\nversion = \"1\"\nprotocol = 1\n\
+         entrypoint = \"bin/mock\"\n[[settings]]\nid = \"token\"\ntitle = \"Token\"\ntype = \"secret\"\nrequired = true\n",
+    )
+    .unwrap();
+    let config = RuntimeConfig {
+        host_version: "test".to_owned(),
+        data_dir: dir.path().join("data"),
+        config_dir: dir.path().join("config"),
+        secrets: Arc::new(askoala_plugin_runtime::settings::MemorySecrets::default()),
+        sandbox: askoala_plugin_runtime::SandboxConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    };
+    Fixture {
+        plugin: ExternalPlugin::new(dir.path().to_owned(), manifest, &[], &config),
+        dir,
+        latest: Arc::new(AtomicU64::new(0)),
+        updates: Arc::default(),
+    }
+}
+
+fn token(value: &str) -> askoala_core::view::FormValues {
+    [(
+        "token".to_owned(),
+        askoala_core::view::FieldValue::Text(value.to_owned()),
+    )]
+    .into()
+}
+
+#[test]
+fn required_settings_gate_queries_then_update_live_or_by_restart() {
+    for (mode, live) in [("live_settings", true), ("settings", false)] {
+        let fx = settings_fixture(mode);
+        fx.query(1, "");
+        let setup = fx.wait(1);
+        assert_eq!(titles(&setup), ["Set up Mock"], "{mode}");
+        assert_eq!(fx.plugin.pid(), None, "not started before setup");
+
+        assert!(
+            fx.plugin
+                .submit("askoala:settings", &token(""))
+                .errors
+                .contains_key("token")
+        );
+        assert!(
+            fx.plugin
+                .submit("askoala:settings", &token("one"))
+                .errors
+                .is_empty()
+        );
+        fx.query(2, "");
+        let first = titles(&fx.wait(2));
+        assert!(first[0].starts_with("token one"), "{first:?}");
+        let pid = fx.plugin.pid();
+        match &fx.wait(2).view {
+            Some(View::List(list)) => {
+                assert_eq!(list.items[0].actions.last().unwrap().id, "askoala:settings");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        fx.plugin.submit("askoala:settings", &token("two"));
+        std::thread::sleep(Duration::from_millis(100));
+        fx.query(3, "");
+        let second = titles(&fx.wait(3));
+        assert!(second[0].starts_with("token two"), "{mode}: {second:?}");
+        assert_eq!(
+            fx.plugin.pid() == pid,
+            live,
+            "{mode}: live keeps the process"
+        );
+    }
 }

@@ -102,6 +102,7 @@ fn check_form(form: &Form) -> Result<(), String> {
                 text("field value", value)?;
                 text("field placeholder", placeholder)
             }
+            FieldKind::Password { placeholder } => text("field placeholder", placeholder),
             FieldKind::Checkbox { .. } => Ok(()),
             FieldKind::Select { options, value } => {
                 if options.len() > MAX_SELECT_OPTIONS {

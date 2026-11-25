@@ -26,7 +26,7 @@ use std::{
     io::{self, BufReader},
     process::ExitCode,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -39,8 +39,8 @@ use askoala_protocol::{
     manifest::capability,
     message::{
         CancelParams, HostCallParams, Incoming, InitializeParams, InitializeResult, InvokeParams,
-        InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, SubmitParams, method,
-        params,
+        InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, SettingsParams,
+        SubmitParams, method, params,
     },
     view::{Status, View},
 };
@@ -48,7 +48,7 @@ pub use askoala_protocol::{
     message::{InvokeOutcome, RpcError, SubmitResult, error_code},
     view,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// How long a host call may take before the SDK gives up.
 const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,6 +63,11 @@ pub trait Plugin: Send + Sync + 'static {
     fn invoke(&self, _item_id: &str, _action_id: &str, _host: &Host) -> InvokeOutcome {
         InvokeOutcome::Close
     }
+
+    /// Called after the user changed this plugin's settings; read them with
+    /// [`Host::setting`]. Most plugins read settings per query and need
+    /// nothing here.
+    fn settings_changed(&self, _host: &Host) {}
 
     /// Handles a form opened by an action of kind `form`. Return errors by
     /// field id (`""` for the whole form) to keep it open.
@@ -102,9 +107,25 @@ pub struct Host {
     pending: Pending,
     next_id: Arc<AtomicU64>,
     capabilities: Arc<Vec<String>>,
+    settings: Arc<RwLock<Map<String, Value>>>,
 }
 
 impl Host {
+    /// A setting declared in `plugin.toml`, with the user's value or the
+    /// default. Secrets arrive here too; never log or render them.
+    #[must_use]
+    pub fn setting(&self, id: &str) -> Option<Value> {
+        self.settings.read().ok()?.get(id).cloned()
+    }
+
+    /// A text, secret or select setting; empty when unset.
+    #[must_use]
+    pub fn setting_str(&self, id: &str) -> String {
+        self.setting(id)
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
     /// Capabilities the host granted at startup.
     #[must_use]
     pub fn capabilities(&self) -> &[String] {
@@ -236,6 +257,7 @@ pub fn run(plugin: impl Plugin) -> ExitCode {
             // Host calls use ids from 1; the host's requests have their own space.
             next_id: Arc::new(AtomicU64::new(1)),
             capabilities: Arc::default(),
+            settings: Arc::default(),
         },
         output,
         latest: Arc::new(AtomicU64::new(0)),
@@ -333,9 +355,14 @@ impl<P: Plugin> Dispatcher<P> {
             ));
         }
         self.host.capabilities = Arc::new(init.capabilities);
+        if let Ok(mut settings) = self.host.settings.write() {
+            *settings = init.settings;
+        }
         Ok(json!(InitializeResult {
             protocol_version: PROTOCOL_VERSION,
             plugin_version: String::new(),
+            // Host::setting always reads the newest values.
+            live_settings: true,
         }))
     }
 
@@ -354,6 +381,17 @@ impl<P: Plugin> Dispatcher<P> {
                     thread::spawn(move || plugin.query(&query.text, &cx));
                 }
                 Err(error) => eprintln!("askoala-plugin-sdk: bad query: {error}"),
+            },
+            method::SETTINGS => match params::<SettingsParams>(value) {
+                Ok(update) => {
+                    if let Ok(mut settings) = self.host.settings.write() {
+                        *settings = update.settings;
+                    }
+                    let plugin = Arc::clone(&self.plugin);
+                    let host = self.host.clone();
+                    thread::spawn(move || plugin.settings_changed(&host));
+                }
+                Err(error) => eprintln!("askoala-plugin-sdk: bad settings: {error}"),
             },
             method::CANCEL => {
                 if let Ok(cancel) = params::<CancelParams>(value) {

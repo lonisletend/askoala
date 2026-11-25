@@ -13,8 +13,9 @@ use std::{
 use askoala_protocol::{
     framing::{read_frame, write_frame},
     message::{
-        HostCallParams, Incoming, InitializeResult, InvokeOutcome, InvokeResult, Message,
-        PROTOCOL_VERSION, QueryParams, RenderParams, SubmitParams, SubmitResult, method, params,
+        HostCallParams, Incoming, InitializeParams, InitializeResult, InvokeOutcome, InvokeResult,
+        Message, PROTOCOL_VERSION, QueryParams, RenderParams, SettingsParams, SubmitParams,
+        SubmitResult, method, params,
     },
     view::{ListItem, ListView, Status, View},
 };
@@ -63,6 +64,7 @@ fn main() -> ExitCode {
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     let mut stdin = BufReader::new(io::stdin().lock());
     let mut next_call = 1000_u64;
+    let settings = Mutex::new(Value::Null);
     eprintln!("mock plugin started in {mode} mode");
 
     loop {
@@ -73,7 +75,14 @@ fn main() -> ExitCode {
             continue;
         };
         match message {
-            Incoming::Request { id, method, .. } if method == method::INITIALIZE => {
+            Incoming::Request {
+                id,
+                method,
+                params: value,
+            } if method == method::INITIALIZE => {
+                if let Ok(init) = params::<InitializeParams>(value) {
+                    *settings.lock().unwrap() = Value::Object(init.settings);
+                }
                 match mode.as_str() {
                     "slow_init" => thread::sleep(Duration::from_secs(30)),
                     "crash_on_start" => return ExitCode::from(7),
@@ -90,6 +99,7 @@ fn main() -> ExitCode {
                                 Ok(json!(InitializeResult {
                                     protocol_version: version,
                                     plugin_version: "mock".to_owned(),
+                                    live_settings: mode == "live_settings",
                                 })),
                             ),
                         );
@@ -139,6 +149,14 @@ fn main() -> ExitCode {
                 send(&out, &Message::response(id, Ok(json!(result))));
             }
             Incoming::Request { id, .. } => send(&out, &Message::response(id, Ok(Value::Null))),
+            Incoming::Notification {
+                method,
+                params: value,
+            } if method == method::SETTINGS => {
+                if let Ok(update) = params::<SettingsParams>(value) {
+                    *settings.lock().unwrap() = Value::Object(update.settings);
+                }
+            }
             Incoming::Notification {
                 method,
                 params: value,
@@ -208,6 +226,17 @@ fn main() -> ExitCode {
                             }
                         }
                         render(&out, query.query_id, &titles);
+                    }
+                    "live_settings" | "settings" => {
+                        let token = settings.lock().unwrap()["token"]
+                            .as_str()
+                            .unwrap_or("-")
+                            .to_owned();
+                        render(
+                            &out,
+                            query.query_id,
+                            &[format!("token {token} pid {}", std::process::id())],
+                        );
                     }
                     "hog" => {
                         // Touch memory until the cgroup limit stops us.

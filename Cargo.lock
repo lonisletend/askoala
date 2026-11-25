@@ -302,6 +302,7 @@ dependencies = [
 name = "askoala-platform-linux"
 version = "0.1.0"
 dependencies = [
+ "askoala-plugin-runtime",
  "serde",
  "thiserror 2.0.18",
  "tracing",
@@ -331,6 +332,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.18",
+ "toml 1.1.4+spec-1.1.0",
  "tracing",
 ]
 

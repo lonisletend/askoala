@@ -24,12 +24,31 @@ fn greeting_count(host: &Host) -> u64 {
 }
 
 impl Plugin for Hello {
+    #[allow(clippy::too_many_lines, reason = "an example that shows every feature")]
     fn query(&self, text: &str, query: &Query) {
+        // Settings declared in plugin.toml; the host keeps them current.
+        let host = query.host();
+        let default_name = host.setting_str("name");
         let name = if text.trim().is_empty() {
-            "world"
+            default_name.as_str()
         } else {
             text.trim()
         };
+        let repeat = host
+            .setting("repeat")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1)
+            .clamp(1, 5);
+        let mark = if host.setting_str("style") == "excited" {
+            "!!!"
+        } else {
+            "!"
+        };
+        let token_length = host.setting_str("token").chars().count();
+        let name = std::iter::repeat_n(name, usize::try_from(repeat).unwrap_or(1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let name = name.as_str();
         let count = greeting_count(query.host());
         let greeting = query
             .host()
@@ -41,7 +60,7 @@ impl Plugin for Hello {
         let mut items = vec![
             ListItem {
                 id: "greet".to_owned(),
-                title: format!("{greeting}, {name}!"),
+                title: format!("{greeting}, {name}{mark}"),
                 subtitle: Some(format!("Greeted {count} times; Enter counts one more")),
                 accessories: vec!["storage".to_owned()],
                 detail: Some(Detail {
@@ -49,11 +68,15 @@ impl Plugin for Hello {
                          The counter lives in the plugin's private storage, reached through \
                          the host's storage capability."
                         .to_owned(),
-                    metadata: vec![("Greetings".to_owned(), count.to_string())],
+                    metadata: vec![
+                        ("Greetings".to_owned(), count.to_string()),
+                        // Never render a secret; its length shows it arrived.
+                        ("Token".to_owned(), format!("{token_length} characters")),
+                    ],
                 }),
                 actions: vec![
                     Action::provider("greet", "Count Greeting"),
-                    Action::copy(format!("Hello, {name}!")),
+                    Action::copy(format!("{greeting}, {name}{mark}")),
                     Action::provider("reset", "Reset Counter"),
                     // Forms are declared in the view; the host renders them
                     // and calls `submit` below.

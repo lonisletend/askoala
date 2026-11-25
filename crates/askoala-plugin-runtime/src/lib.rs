@@ -5,6 +5,7 @@ pub mod external;
 pub mod host;
 pub mod install;
 pub mod sandbox;
+pub mod settings;
 pub mod storage;
 pub mod store;
 
@@ -12,3 +13,4 @@ pub use discovery::{Discovered, Discovery, Source, discover, search_roots, user_
 pub use external::{ExternalPlugin, Health, RuntimeConfig};
 pub use host::{PluginHost, PluginStatus};
 pub use sandbox::{SandboxConfig, SandboxState};
+pub use settings::{PluginSettings, SecretStore};

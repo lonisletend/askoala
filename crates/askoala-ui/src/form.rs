@@ -110,6 +110,20 @@ impl FormPage {
                     ));
                     FieldState::Text(input)
                 }
+                FieldKind::Password { placeholder } => {
+                    let placeholder = placeholder.clone();
+                    let input = cx.new(|cx| TextInput::new(placeholder, cx).compact().masked());
+                    let id = field.id.clone();
+                    subscriptions.push(cx.subscribe(
+                        &input,
+                        move |page, _, _: &InputChanged, cx| {
+                            if page.errors.remove(&id).is_some() {
+                                cx.notify();
+                            }
+                        },
+                    ));
+                    FieldState::Text(input)
+                }
                 FieldKind::Checkbox { value } => FieldState::Checkbox(*value),
                 FieldKind::Select { options, value } => FieldState::Select(
                     options
@@ -205,6 +219,11 @@ impl FormPage {
             .zip(&self.fields)
             .map(|(field, state)| {
                 let value = match (state, &field.kind) {
+                    // A single space clears a saved secret, so passwords
+                    // are passed on untrimmed.
+                    (FieldState::Text(input), FieldKind::Password { .. }) => {
+                        FieldValue::Text(input.read(cx).text().to_string())
+                    }
                     (FieldState::Text(input), _) => {
                         FieldValue::Text(input.read(cx).text().trim().to_owned())
                     }

@@ -307,6 +307,25 @@ cargo test --workspace --all-features
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
 
+### 2026-11-25（插件设置）
+
+- 计划外需求：插件级设置（为大模型类插件的网关 URL、模型、API Key 做准备）。先调研
+  Raycast/Alfred/Ulauncher 的密码类配置存储，结论与设计见 `docs/design.md` 6.6。
+- 完成：manifest `[[settings]]`（五种类型及校验）、`initialize.settings`、
+  `settings` 通知与 `live_settings`；`askoala-plugin-runtime::settings`
+  （`PluginSettings`、`SecretStore`，文件/内存/不可用实现）；`ExternalPlugin` 必填
+  引导、追加“Plugin Settings…”、保存后通知或重启；`PluginHost`/`plugin` 命令入口；
+  `askoala-platform-linux::keyring`（Secret Service，plain 会话，zbus 直接调用）；
+  表单新增 `password` 字段（圆点显示、禁止复制/剪切）；新设置
+  `plugins.allow_plaintext_secrets`；doctor 与 Desktop Integration 显示密钥存储；
+  hello 与模板插件加入示例设置。
+- 验证：fmt、严格 clippy、135 个测试通过，新增覆盖设置声明解析与拒绝、默认值、
+  必填与范围校验、密钥不写入设置文件、表单不带回密钥且留空保留、删除、手工错误
+  类型回退、文件存储 0600、不可用存储的报错、必填项未填时不启动插件、动作追加、
+  `live_settings` 下不重启而普通插件重启。实机：钥匙串写入、覆盖、读取、按插件
+  删除的往返测试通过并已清理。
+- 阻塞：插件设置界面与 hello 示例待用户实机验证。
+
 ### 2026-11-25（设置页）
 
 - 计划外需求：全局设置页。设计见 `docs/design.md` 10.1；插件设置以后放在插件内部。

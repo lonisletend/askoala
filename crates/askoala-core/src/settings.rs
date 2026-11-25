@@ -198,6 +198,19 @@ pub static SETTINGS: &[Setting] = &[
             Kind::Bool,
         ))
     },
+    Setting {
+        confirm: Some(
+            "Secrets such as API keys will be stored unencrypted in a file only you can read. \
+             Use this only when no system keyring (GNOME Keyring, KeePassXC) is available.",
+        ),
+        ..restart(setting(
+            "plugins.allow_plaintext_secrets",
+            Section::Plugins,
+            "Allow Plain-Text Secrets",
+            "Store plugin secrets in a private file when no system keyring is running.",
+            Kind::Bool,
+        ))
+    },
     restart(setting(
         "plugins.memory_max",
         Section::Plugins,

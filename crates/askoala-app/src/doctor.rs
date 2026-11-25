@@ -274,6 +274,10 @@ fn print_plugins(paths: &AppPaths, plugins: &askoala_core::PluginsConfig) {
         askoala_plugin_runtime::sandbox::state(&sandbox).describe()
     );
     println!(
+        "plugins.secrets={}",
+        crate::plugins::secret_store(paths, plugins).describe()
+    );
+    println!(
         "plugins.limits=MemoryMax={} TasksMax={}",
         if sandbox.memory_max.is_empty() {
             "none"

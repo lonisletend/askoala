@@ -15,6 +15,8 @@ pub mod method {
     pub const INVOKE: &str = "invoke";
     /// Host → plugin request: a form was submitted.
     pub const SUBMIT: &str = "submit";
+    /// Host → plugin notification with new setting values.
+    pub const SETTINGS: &str = "settings";
     pub const SHUTDOWN: &str = "shutdown";
     pub const RENDER: &str = "render";
     pub const HOST_CALL: &str = "host/call";
@@ -189,13 +191,23 @@ pub fn params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
         .map_err(|error| RpcError::new(error_code::INVALID_PARAMS, error.to_string()))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InitializeParams {
     pub protocol_version: u32,
     pub host_version: String,
     pub command_id: String,
     /// Capabilities the plugin may use through `host/call`.
     pub capabilities: Vec<String>,
+    /// Values of the plugin's declared settings, secrets included.
+    #[serde(default)]
+    pub settings: serde_json::Map<String, Value>,
+}
+
+/// Host → plugin notification: settings changed. Only sent to plugins
+/// whose `InitializeResult` set `live_settings`; others are restarted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingsParams {
+    pub settings: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +215,9 @@ pub struct InitializeResult {
     pub protocol_version: u32,
     #[serde(default)]
     pub plugin_version: String,
+    /// The plugin applies `settings` notifications without a restart.
+    #[serde(default)]
+    pub live_settings: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

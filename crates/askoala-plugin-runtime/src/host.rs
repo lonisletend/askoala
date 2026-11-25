@@ -3,13 +3,16 @@
 //! the CLI makes a short-lived one to install and manage plugins.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use askoala_core::provider::Provider;
+use askoala_core::{
+    provider::Provider,
+    view::{Form, FormValues},
+};
 use askoala_protocol::manifest::Manifest;
 use tracing::{info, warn};
 
@@ -17,6 +20,7 @@ use crate::{
     discovery::{Discovered, Source, discover, search_roots, user_root},
     external::{ExternalPlugin, Health, RuntimeConfig},
     install::{self, InstallError, Installed, Prepared},
+    settings::PluginSettings,
     store::{PluginRecord, StateStore},
 };
 
@@ -85,6 +89,11 @@ impl PluginHost {
         };
         host.reload();
         host
+    }
+
+    #[must_use]
+    pub fn secrets(&self) -> &Arc<dyn crate::SecretStore> {
+        &self.config.secrets
     }
 
     #[must_use]
@@ -261,6 +270,48 @@ impl PluginHost {
         Ok(())
     }
 
+    /// The settings form of plugin `id`; `None` when it declares none.
+    #[must_use]
+    pub fn settings_form(&self, id: &str) -> Option<Form> {
+        let entries = lock(&self.entries);
+        let entry = entries.iter().find(|entry| entry.found.manifest.id == id)?;
+        if entry.found.manifest.settings.is_empty() {
+            return None;
+        }
+        Some(
+            PluginSettings::new(&self.config.config_dir, id)
+                .form(&entry.found.manifest, self.config.secrets.as_ref()),
+        )
+    }
+
+    /// Saves settings of plugin `id`; a running plugin is told or restarted.
+    ///
+    /// # Errors
+    ///
+    /// Returns messages by field id.
+    pub fn save_settings(
+        &self,
+        id: &str,
+        values: &FormValues,
+    ) -> Result<(), BTreeMap<String, String>> {
+        let (manifest, plugin) = {
+            let entries = lock(&self.entries);
+            let entry = entries
+                .iter()
+                .find(|entry| entry.found.manifest.id == id)
+                .ok_or_else(|| BTreeMap::from([(String::new(), format!("no plugin {id}"))]))?;
+            (entry.found.manifest.clone(), entry.plugin.clone())
+        };
+        match plugin {
+            Some(plugin) => plugin.save_settings(values),
+            None => PluginSettings::new(&self.config.config_dir, id).submit(
+                &manifest,
+                values,
+                self.config.secrets.as_ref(),
+            ),
+        }
+    }
+
     /// Unpacks and validates a package without installing it.
     ///
     /// # Errors
@@ -321,6 +372,12 @@ impl PluginHost {
             warn!(plugin = id, %error, "cannot forget plugin state");
         }
         if purge {
+            // Settings and keyring secrets count as the plugin's data.
+            if let Err(error) = PluginSettings::new(&self.config.config_dir, id)
+                .remove(self.config.secrets.as_ref())
+            {
+                warn!(plugin = id, %error, "cannot delete plugin settings");
+            }
             let data = self.config.data_dir.join("plugin-data").join(id);
             match fs::remove_dir_all(&data) {
                 Ok(()) => info!(plugin = id, "deleted plugin data"),

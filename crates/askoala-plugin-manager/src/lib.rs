@@ -13,8 +13,8 @@ use std::{
 };
 
 use askoala_core::{
-    provider::{ActionOutcome, ArgumentMode, CommandInfo, Provider, QueryContext},
-    view::{Action, Detail, Icon, ListItem, ListView, Status, View},
+    provider::{ActionOutcome, ArgumentMode, CommandInfo, FormOutcome, Provider, QueryContext},
+    view::{Action, Detail, Form, FormValues, Icon, ListItem, ListView, Status, View},
 };
 use askoala_plugin_runtime::{PluginHost, PluginStatus};
 use tracing::warn;
@@ -23,6 +23,8 @@ pub const COMMAND_ID: &str = "plugin";
 const INSTALL_PREFIX: &str = "install:";
 const PLUGIN_PREFIX: &str = "plugin:";
 const BUILTIN_PREFIX: &str = "builtin:";
+/// Settings forms opened from the plugin list carry the plugin id.
+const SETTINGS_PREFIX: &str = "plugin-settings:";
 
 type OnChange = Arc<dyn Fn() + Send + Sync>;
 /// Desktop integration rows (name, state), e.g. clipboard and blur.
@@ -118,7 +120,16 @@ impl PluginManager {
                 .statuses()
                 .iter()
                 .filter(|status| matches(&status.manifest.id, &status.manifest.name))
-                .map(plugin_item),
+                .map(|status| {
+                    let settings = self
+                        .host
+                        .settings_form(&status.manifest.id)
+                        .map(|mut form| {
+                            form.id = format!("{SETTINGS_PREFIX}{}", status.manifest.id);
+                            form
+                        });
+                    plugin_item(status, settings)
+                }),
         );
         items.extend(
             self.builtins
@@ -283,7 +294,29 @@ impl PluginManager {
     }
 }
 
+impl PluginManager {
+    fn submit_settings(&self, id: &str, values: &FormValues) -> FormOutcome {
+        match self.host.save_settings(id, values) {
+            Ok(()) => {
+                self.set_notice(true, format!("Saved settings of {id}"));
+                FormOutcome::done(ActionOutcome::Refresh)
+            }
+            Err(errors) => FormOutcome {
+                outcome: ActionOutcome::KeepOpen,
+                errors,
+            },
+        }
+    }
+}
+
 impl Provider for PluginManager {
+    fn submit(&self, form_id: &str, values: &FormValues) -> FormOutcome {
+        match form_id.strip_prefix(SETTINGS_PREFIX) {
+            Some(id) => self.submit_settings(id, values),
+            None => FormOutcome::error("", "Unknown form"),
+        }
+    }
+
     fn info(&self) -> CommandInfo {
         CommandInfo {
             id: COMMAND_ID.to_owned(),
@@ -398,7 +431,7 @@ fn ago(at: SystemTime) -> String {
     }
 }
 
-fn plugin_item(status: &PluginStatus) -> ListItem {
+fn plugin_item(status: &PluginStatus, settings: Option<Form>) -> ListItem {
     let manifest = &status.manifest;
     let id = &manifest.id;
     let mut metadata = vec![
@@ -445,6 +478,9 @@ fn plugin_item(status: &PluginStatus) -> ListItem {
         actions.push(Action::provider("restart", "Restart Plugin"));
     } else {
         actions.push(Action::provider("enable", "Enable Plugin"));
+    }
+    if let Some(form) = settings {
+        actions.push(Action::form("settings", "Plugin Settings…", form));
     }
     for capability in &manifest.capabilities {
         actions.push(if status.granted.contains(capability) {

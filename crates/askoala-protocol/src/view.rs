@@ -158,6 +158,12 @@ pub enum FieldKind {
         #[serde(default)]
         placeholder: String,
     },
+    /// Masked single-line text. The current value is never sent; the
+    /// placeholder says whether one is stored.
+    Password {
+        #[serde(default)]
+        placeholder: String,
+    },
     Checkbox {
         #[serde(default)]
         value: bool,

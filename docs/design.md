@@ -354,6 +354,35 @@ SDK 提供：
 - mock host、协议一致性测试和插件模板。
 - 与宿主版本兼容性检查。
 
+### 6.6 插件设置
+
+插件在 `plugin.toml` 用 `[[settings]]` 声明设置项，宿主渲染、校验和保存，插件不写
+设置界面。字段：`id`（小写、数字、下划线）、`title`、`description`、`required`、
+`type` 及其参数：`text`（`default`、`placeholder`）、`secret`（`placeholder`）、
+`number`（`default`、`min`、`max`）、`checkbox`（`default`）、`select`
+（`options` 为 `value`/`title`，`default`）。每个插件最多 32 项，安装时校验。
+
+- 入口：插件视图里每个条目的动作面板末尾由宿主追加“Plugin Settings…”（不超过
+  16 个动作时）；`plugin` 管理命令中每个插件也有该入口。全局设置页不显示插件设置。
+- 必填项缺值时宿主不查询插件，而是显示“Set up <插件>”和设置表单。
+- 存储：普通值在 `$XDG_CONFIG_HOME/askoala/plugins/<id>.toml`（可手工编辑，类型
+  不符时用默认值）；`secret` 存入系统钥匙串（Secret Service：GNOME Keyring、
+  KeePassXC、KWallet），每项一个条目，属性 `application=askoala`、
+  `askoala-plugin`、`askoala-setting`。没有可用钥匙串时拒绝保存，除非开启
+  `[plugins] allow_plaintext_secrets`（存入 0600 文件，需确认，doctor 标出）。
+  密码字段输入时显示圆点、不可复制；表单从不带回已存的值，留空保留，只输入空格
+  清除。密钥不进入日志、诊断导出、明细栏或复制动作。
+- 交付：`initialize` 的 `settings` 带全部值（含密钥，只给声明它的插件）；保存后若
+  插件在 `InitializeResult` 声明 `live_settings`，宿主发 `settings` 通知，否则重启
+  插件。SDK 总是声明 `live_settings`，提供 `Host::setting`/`setting_str` 与
+  `Plugin::settings_changed`。
+- 卸载并删除数据时同时删除设置文件和钥匙串条目。
+
+调研（2026-11-25）：Raycast 把 `password` 类偏好存在本地加密库、密钥在 macOS
+钥匙串；Alfred 只把变量标为不导出；Ulauncher 明文存在配置目录。Linux 上对应
+Raycast 的做法是 Secret Service；它防磁盘与备份泄露，不防同用户的其他进程。
+插件在沙箱中无法访问会话总线，只能拿到宿主交给它的自身设置。
+
 ## 7. 输入路由
 
 - 普通输入和空输入默认交给 `launch`。

@@ -17,11 +17,14 @@ use askoala_platform_linux::{
     CLIPBOARD_CAPABILITY, GnomeExtension, PASTE_CAPABILITY, WINDOW_STYLE_CAPABILITY,
 };
 use askoala_plugin_manager::PluginManager;
-use askoala_plugin_runtime::{PluginHost, RuntimeConfig, SandboxConfig};
+use askoala_plugin_runtime::{
+    PluginHost, RuntimeConfig, SandboxConfig, SecretStore,
+    settings::{FileSecrets, UnavailableSecrets},
+};
 use askoala_quicklinks::{QuickLinks, UriOpener};
 use askoala_ui::ShortcutsProvider;
 use clap::Subcommand;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Built-in commands plus external plugins. The plugin part changes at
 /// runtime; [`Catalog::provider_set`] builds the routing for new windows.
@@ -68,9 +71,12 @@ impl Catalog {
         let watched = Arc::clone(&clip_stack);
         let appearance = platform.appearance;
         let sandbox = sandbox_config(plugins);
+        let secrets = host.secrets().describe();
         let manager: Arc<dyn Provider> = Arc::new(
             PluginManager::new(Arc::clone(&host), builtin_infos, on_change).with_integrations(
-                Arc::new(move || integration_status(appearance, &sandbox, watched.is_watching())),
+                Arc::new(move || {
+                    integration_status(appearance, &sandbox, &secrets, watched.is_watching())
+                }),
             ),
         );
         let mut builtins = vec![manager];
@@ -154,6 +160,7 @@ pub(crate) struct Platform {
 fn integration_status(
     appearance: AppearanceMode,
     sandbox: &SandboxConfig,
+    secrets: &str,
     watching: bool,
 ) -> Vec<(String, String)> {
     let extension = GnomeExtension::connect();
@@ -195,6 +202,7 @@ fn integration_status(
             "Plugin sandbox",
             &askoala_plugin_runtime::sandbox::state(sandbox).describe(),
         ),
+        row("Plugin secrets", secrets),
         row(
             "Blur",
             &match (appearance.wants_blur(), has(WINDOW_STYLE_CAPABILITY)) {
@@ -241,11 +249,26 @@ pub(crate) fn sandbox_config(plugins: &PluginsConfig) -> SandboxConfig {
     }
 }
 
+/// The system keyring, else the opt-in plain-text file, else a store that
+/// refuses secrets and says why.
+pub(crate) fn secret_store(paths: &AppPaths, plugins: &PluginsConfig) -> Arc<dyn SecretStore> {
+    match askoala_platform_linux::keyring::Keyring::connect() {
+        Ok(keyring) => Arc::new(keyring),
+        Err(reason) if plugins.allow_plaintext_secrets => {
+            warn!(%reason, "no keyring; plugin secrets are stored in plain text");
+            Arc::new(FileSecrets::new(paths.state_dir.join("plugin-secrets")))
+        }
+        Err(reason) => Arc::new(UnavailableSecrets(reason)),
+    }
+}
+
 fn host(paths: &AppPaths, plugins: &PluginsConfig) -> PluginHost {
     let config = RuntimeConfig {
         host_version: env!("CARGO_PKG_VERSION").to_owned(),
         data_dir: paths.data_dir.clone(),
+        config_dir: paths.config_dir.clone(),
         sandbox: sandbox_config(plugins),
+        secrets: secret_store(paths, plugins),
     };
     PluginHost::new(config, reserved(), &paths.database_file())
 }

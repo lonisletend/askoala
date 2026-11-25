@@ -9,3 +9,10 @@ argument_mode = "required"
 aliases = ["wc"]
 icon = "W"
 capabilities = ["storage"]
+
+# Optional per-plugin setting; the host renders the form and stores it.
+[[settings]]
+id = "count_lines"
+title = "Count Lines in the Title"
+type = "checkbox"
+default = false
