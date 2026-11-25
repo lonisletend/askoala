@@ -1154,6 +1154,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             if capabilities.contains(wl_seat::Capability::Keyboard) {
                 let keyboard = seat.get_keyboard(qh, ());
 
+                // askoala: the seat re-announces its capabilities, e.g. when a
+                // (virtual) keyboard is added. Without destroying the previous
+                // text input, every leaked one receives the IME's commit, so
+                // each typed character arrived several times.
+                if let Some(text_input) = state.text_input.take() {
+                    text_input.destroy();
+                }
                 state.text_input = state
                     .globals
                     .text_input_manager

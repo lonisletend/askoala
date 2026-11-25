@@ -319,6 +319,10 @@ cargo test --workspace --all-features
   命令与 `AppConfig::set_theme`（只改一行）；doctor 输出 `appearance.theme`。
 - 验证：fmt、严格 clippy、123 个测试通过，新增覆盖颜色解析、继承与错误拒绝、模板
   往返、system/内置/自定义/损坏/缺失主题的解析与回退、写回配置保留其余内容。
+- 修复：输入时每个字符出现多次。调试日志显示输入法的一次 `CommitString` 被重复
+  收到三次：GPUI 在 Wayland seat 重新通告键盘能力（如新增虚拟或外接键盘）时新建
+  `zwp_text_input_v3` 却不销毁旧的，输入法把提交发给每一个对象。vendor gpui 第二处
+  补丁：新建前销毁旧对象（`vendor/gpui-askoala.patch`、`vendor/README.md`）。
 - 阻塞：两套主题与自定义主题的视觉效果待用户确认。
 
 ### 2026-11-25（Quicklinks 与通用表单）

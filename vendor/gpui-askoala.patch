@@ -1,6 +1,5 @@
-diff -ru a/src/platform/linux/wayland/client.rs b/src/platform/linux/wayland/client.rs
---- a/src/platform/linux/wayland/client.rs	2006-07-24 09:21:28.000000000 +0800
-+++ b/src/platform/linux/wayland/client.rs	2026-11-15 18:07:25.629335172 +0800
+--- a/src/platform/linux/wayland/client.rs
++++ b/src/platform/linux/wayland/client.rs
 @@ -384,9 +384,9 @@
          {
              state.keyboard_focused_window = Some(window);
@@ -14,3 +13,17 @@ diff -ru a/src/platform/linux/wayland/client.rs b/src/platform/linux/wayland/cli
      }
  }
  
+@@ -1154,6 +1154,13 @@
+             if capabilities.contains(wl_seat::Capability::Keyboard) {
+                 let keyboard = seat.get_keyboard(qh, ());
+ 
++                // askoala: the seat re-announces its capabilities, e.g. when a
++                // (virtual) keyboard is added. Without destroying the previous
++                // text input, every leaked one receives the IME's commit, so
++                // each typed character arrived several times.
++                if let Some(text_input) = state.text_input.take() {
++                    text_input.destroy();
++                }
+                 state.text_input = state
+                     .globals
+                     .text_input_manager
