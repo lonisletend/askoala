@@ -147,6 +147,8 @@ pub enum ConfigError {
     },
     #[error("failed to serialize default config: {0}")]
     Serialize(#[from] toml::ser::Error),
+    #[error("unknown setting {0}")]
+    Key(String),
     #[error("failed to write config {path}: {source}")]
     Write {
         path: String,
@@ -190,13 +192,33 @@ impl AppConfig {
         }
     }
 
-    /// Sets `[appearance] theme` in the config file, keeping everything else
-    /// (comments and unknown keys included) as written.
+    /// Sets `[appearance] theme` in the config file.
     ///
     /// # Errors
     ///
     /// Fails when the file cannot be read or written.
     pub fn set_theme(paths: &AppPaths, theme: &str) -> Result<(), ConfigError> {
+        Self::set_value(
+            paths,
+            "appearance.theme",
+            Some(&toml::Value::String(theme.to_owned())),
+        )
+    }
+
+    /// Sets `key` (`section.name`) in the config file, or removes it so the
+    /// default applies when `value` is `None`. Comments, other keys and
+    /// unknown keys stay as written. The result must still parse, otherwise
+    /// nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Fails for keys without a section, when the file cannot be read or
+    /// written, or when the new value makes the file invalid.
+    pub fn set_value(
+        paths: &AppPaths,
+        key: &str,
+        value: Option<&toml::Value>,
+    ) -> Result<(), ConfigError> {
         let path = paths.config_file();
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -208,11 +230,26 @@ impl AppConfig {
                 });
             }
         };
-        let updated = with_theme(&text, theme);
+        let (section, name) = key
+            .split_once('.')
+            .ok_or_else(|| ConfigError::Key(key.to_owned()))?;
+        let updated = with_value(&text, section, name, value);
+        toml::from_str::<Self>(&updated).map_err(|source| ConfigError::Parse {
+            path: path.display().to_string(),
+            source,
+        })?;
         fs::write(&path, updated).map_err(|source| ConfigError::Write {
             path: path.display().to_string(),
             source,
         })
+    }
+
+    /// The value of `key` (`section.name`) in this configuration.
+    #[must_use]
+    pub fn value(&self, key: &str) -> Option<toml::Value> {
+        let (section, name) = key.split_once('.')?;
+        let table = toml::Value::try_from(self).ok()?;
+        table.get(section)?.get(name).cloned()
     }
 
     fn write(&self, path: &Path) -> Result<(), ConfigError> {
@@ -224,36 +261,51 @@ impl AppConfig {
     }
 }
 
-/// Replaces or inserts `theme = "<name>"` in the `[appearance]` table.
-fn with_theme(text: &str, theme: &str) -> String {
-    let line = format!("theme = {}", toml::Value::String(theme.to_owned()));
+/// Replaces, inserts or (for `None`) removes `name = value` in `[section]`.
+fn with_value(text: &str, section: &str, name: &str, value: Option<&toml::Value>) -> String {
+    let line = value.map(|value| format!("{name} = {value}"));
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let header = lines.iter().position(|line| line.trim() == "[appearance]");
-    if let Some(start) = header {
+    let header = format!("[{section}]");
+    let start = lines.iter().position(|line| line.trim() == header);
+    if let Some(start) = start {
         let end = lines[start + 1..]
             .iter()
             .position(|line| line.trim_start().starts_with('['))
             .map_or(lines.len(), |offset| start + 1 + offset);
         let existing = (start + 1..end).find(|&index| {
-            let trimmed = lines[index].trim_start();
-            trimmed
-                .strip_prefix("theme")
+            lines[index]
+                .trim_start()
+                .strip_prefix(name)
                 .is_some_and(|rest| rest.trim_start().starts_with('='))
         });
-        match existing {
-            Some(index) => lines[index] = line,
-            None => lines.insert(start + 1, line),
+        match (existing, line) {
+            (Some(index), Some(line)) => lines[index] = line,
+            (Some(index), None) => {
+                lines.remove(index);
+            }
+            (None, Some(line)) => lines.insert(start + 1, line),
+            (None, None) => {}
         }
-    } else {
+    } else if let Some(line) = line {
         if lines.last().is_some_and(|last| !last.is_empty()) {
             lines.push(String::new());
         }
-        lines.push("[appearance]".to_owned());
+        lines.push(header);
         lines.push(line);
     }
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+#[cfg(test)]
+fn with_theme(text: &str, theme: &str) -> String {
+    with_value(
+        text,
+        "appearance",
+        "theme",
+        Some(&toml::Value::String(theme.to_owned())),
+    )
 }
 
 #[cfg(test)]
@@ -321,6 +373,46 @@ mod tests {
                 == "dark"
         );
         assert_eq!(with_theme("", "dark"), "[appearance]\ntheme = \"dark\"\n");
+    }
+
+    #[test]
+    fn values_are_set_removed_and_validated() {
+        let root = TempDir::new().unwrap();
+        let paths = AppPaths::for_test(root.path()).unwrap();
+        std::fs::write(paths.config_file(), "# keep\n[clipboard]\nmax_items = 5\n").unwrap();
+        AppConfig::set_value(
+            &paths,
+            "clipboard.max_items",
+            Some(&toml::Value::Integer(20)),
+        )
+        .unwrap();
+        AppConfig::set_value(
+            &paths,
+            "window.hide_on_focus_loss",
+            Some(&toml::Value::Boolean(false)),
+        )
+        .unwrap();
+        let (config, _) = AppConfig::load_or_default(&paths);
+        assert_eq!(config.clipboard.max_items, 20);
+        assert!(!config.window.hide_on_focus_loss);
+        assert_eq!(
+            config.value("clipboard.max_items"),
+            Some(toml::Value::Integer(20))
+        );
+        assert!(
+            AppConfig::set_value(
+                &paths,
+                "clipboard.max_items",
+                Some(&toml::Value::String("x".into()))
+            )
+            .is_err(),
+            "an invalid value is not written"
+        );
+        AppConfig::set_value(&paths, "clipboard.max_items", None).unwrap();
+        let text = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(text.starts_with("# keep\n[clipboard]\n"), "{text}");
+        assert!(!text.contains("max_items"));
+        assert!(AppConfig::set_value(&paths, "nosection", None).is_err());
     }
 
     #[test]

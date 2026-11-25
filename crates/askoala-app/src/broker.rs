@@ -65,6 +65,10 @@ pub(crate) enum DaemonEvent {
     PluginsChanged,
     /// The active theme changed; open windows redraw.
     ThemeChanged,
+    /// `config.toml` changed through the settings command.
+    ConfigChanged,
+    /// Quit; the GNOME extension or D-Bus activation starts a new daemon.
+    Restart,
 }
 
 /// Bounded queue from D-Bus and platform threads to the GPUI thread. The GPUI

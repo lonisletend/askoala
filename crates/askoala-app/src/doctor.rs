@@ -292,6 +292,7 @@ fn print_plugins(paths: &AppPaths, plugins: &askoala_core::PluginsConfig) {
             askoala_clip_stack::COMMAND_ID.to_owned(),
             askoala_quicklinks::COMMAND_ID.to_owned(),
             crate::themes::COMMAND_ID.to_owned(),
+            crate::settings::COMMAND_ID.to_owned(),
         ],
     );
     println!("plugins.count={}", discovery.plugins.len());

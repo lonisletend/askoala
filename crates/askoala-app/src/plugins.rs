@@ -47,15 +47,7 @@ impl Catalog {
         let clip_stack = Arc::new(
             ClipStack::new(
                 &paths.state_dir.join("clipboard.sqlite"),
-                ClipConfig {
-                    limits: Limits {
-                        max_items: clipboard.max_items,
-                        retention_secs: i64::from(clipboard.retention_days) * 86_400,
-                        max_item_bytes: clipboard.max_item_bytes,
-                    },
-                    skip_secrets: clipboard.skip_secrets,
-                    exclude_apps: clipboard.exclude_apps.clone(),
-                },
+                clip_config(clipboard),
             )
             .with_paster(platform.paster),
         );
@@ -68,6 +60,7 @@ impl Catalog {
             Arc::clone(&quicklinks) as Arc<dyn Provider>,
             Arc::new(ShortcutsProvider),
             Arc::new(crate::themes::ThemesProvider::new(platform.themes)),
+            platform.settings,
         ];
         others.extend(askoala_fake_providers::providers());
         let mut builtin_infos = vec![askoala_launch::command_info()];
@@ -134,12 +127,26 @@ impl Catalog {
     }
 }
 
+pub(crate) fn clip_config(clipboard: &ClipboardConfig) -> ClipConfig {
+    ClipConfig {
+        record: clipboard.record,
+        limits: Limits {
+            max_items: clipboard.max_items,
+            retention_secs: i64::from(clipboard.retention_days) * 86_400,
+            max_item_bytes: clipboard.max_item_bytes,
+        },
+        skip_secrets: clipboard.skip_secrets,
+        exclude_apps: clipboard.exclude_apps.clone(),
+    }
+}
+
 /// Desktop shell integrations the built-in commands use.
 pub(crate) struct Platform {
     pub activator: Arc<dyn AppActivator>,
     pub paster: Arc<dyn Paster>,
     pub opener: Arc<dyn UriOpener>,
     pub themes: Arc<crate::themes::ThemeState>,
+    pub settings: Arc<dyn Provider>,
     pub appearance: AppearanceMode,
 }
 
@@ -221,6 +228,7 @@ fn reserved() -> Vec<String> {
     reserved.push(askoala_clip_stack::COMMAND_ID.to_owned());
     reserved.push(askoala_quicklinks::COMMAND_ID.to_owned());
     reserved.push(crate::themes::COMMAND_ID.to_owned());
+    reserved.push(crate::settings::COMMAND_ID.to_owned());
     reserved
 }
 

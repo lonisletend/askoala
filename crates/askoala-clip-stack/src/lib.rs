@@ -11,7 +11,7 @@ use std::{
     fmt::Write as _,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -49,6 +49,8 @@ pub trait Paster: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct ClipConfig {
+    /// Store new copies; off keeps the history readable.
+    pub record: bool,
     pub limits: Limits,
     /// Drop copies a password manager marked as secret.
     pub skip_secrets: bool,
@@ -69,7 +71,7 @@ pub enum Recorded {
 
 pub struct ClipStack {
     history: Option<History>,
-    config: ClipConfig,
+    config: RwLock<ClipConfig>,
     paster: Option<Arc<dyn Paster>>,
     /// A clipboard backend currently feeds `record`.
     watching: AtomicBool,
@@ -111,7 +113,7 @@ impl ClipStack {
     pub fn with_history(history: Option<History>, config: ClipConfig) -> Self {
         Self {
             history,
-            config,
+            config: RwLock::new(config),
             paster: None,
             watching: AtomicBool::new(false),
             notice: Mutex::default(),
@@ -123,6 +125,27 @@ impl ClipStack {
     pub fn with_paster(mut self, paster: Arc<dyn Paster>) -> Self {
         self.paster = Some(paster);
         self
+    }
+
+    fn config(&self) -> ClipConfig {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Applies changed settings at once.
+    pub fn set_config(&self, config: ClipConfig) {
+        if let Some(history) = &self.history {
+            history.set_limits(config.limits);
+            if let Err(error) = history.prune(now()) {
+                warn!(%error, "cannot prune clipboard history");
+            }
+        }
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
     }
 
     /// Whether copies are currently being reported; shown when the history
@@ -141,10 +164,11 @@ impl ClipStack {
         let Some(history) = &self.history else {
             return Recorded::Skipped;
         };
-        if history.paused() {
+        let config = self.config();
+        if history.paused() || !config.record {
             return Recorded::Paused;
         }
-        if secret && self.config.skip_secrets {
+        if secret && config.skip_secrets {
             return Recorded::Secret;
         }
         // GNOME names windows without a desktop file `window:<n>`; that
@@ -156,8 +180,7 @@ impl ClipStack {
         };
         let bare = source_app.strip_suffix(".desktop").unwrap_or(source_app);
         if !bare.is_empty()
-            && self
-                .config
+            && config
                 .exclude_apps
                 .iter()
                 .any(|app| app.strip_suffix(".desktop").unwrap_or(app) == bare)

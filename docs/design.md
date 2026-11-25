@@ -541,6 +541,27 @@ $XDG_RUNTIME_DIR/askoala/
 使用频率；插件私有数据使用独立命名空间或独立数据库，卸载时由用户决定是否
 保留。日志通过 `tracing` 输出至 user journal，并包含 plugin ID 和 request ID。
 
+### 10.1 设置页
+
+内置命令 `settings`（别名 `prefs`，名称 “Askoala Settings”）。每项设置由
+`askoala_core::settings::SETTINGS` 中的一条描述驱动：配置键（`section.name`）、
+分组、标题、说明、类型（开关、选项、整数及单位与范围与换算、systemd 大小、
+字符串列表、跳转到其他命令）、生效方式（立即或重启后）和开启前的确认文字。
+
+- 列表每行显示标题、分组和当前值，改过的标“Modified”；明细显示当前值、默认值、
+  配置键与生效方式。开关回车即切换（带确认的开关先弹确认表单），其他类型回车打开
+  单字段表单，校验错误显示在字段下；改过的项可“Reset to Default”（删除该行）。
+- 写回：`AppConfig::set_value` 只替换或删除对应一行，保留注释与未知键，写入前用
+  完整解析校验。daemon 收到 `ConfigChanged` 后重新加载：窗口行为、主题、背景效果
+  与剪贴板设置立即生效；插件沙箱与资源限制标为重启后生效，并提供“Restart
+  Askoala”（daemon 退出后由扩展或 D-Bus 激活重新启动）。手工修改 `config.toml`
+  在下次呼出时生效。
+- 全局快捷键：存为 GNOME 自定义快捷键。已有运行 `askoala --toggle` 的自定义
+  快捷键时编辑它，否则新建 `custom-keybindings/askoala/`；其他条目从不修改。被
+  GNOME 内置快捷键或其他自定义快捷键占用时拒绝并说明占用者；留空即取消。
+- 关于：版本、配置文件路径、用默认编辑器打开 `config.toml`。
+- 插件自己的设置以后放在各插件内部，进入插件后显示，不混入此页。
+
 ## 11. 安全与可靠性
 
 - manifest 声明能力，安装时授权；未授权的 host call 返回结构化错误。

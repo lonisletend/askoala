@@ -307,6 +307,22 @@ cargo test --workspace --all-features
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
 
+### 2026-11-25（设置页）
+
+- 计划外需求：全局设置页。设计见 `docs/design.md` 10.1；插件设置以后放在插件内部。
+- 完成：`askoala_core::settings` 描述表（13 项）与 `AppConfig::set_value`/`value`
+  （按键名改一行、删除即恢复默认、写前校验）；`askoala-platform-linux::hotkey`
+  （读取 GNOME 自定义与内置快捷键、冲突检测、复用已有 Askoala 条目）；内置
+  `settings` 命令；daemon 新增 `ConfigChanged`（立即应用可热更新的设置）与
+  `Restart`，呼出时检查 `config.toml` 修改时间；剪贴板设置可热更新（记录开关、
+  条数/天数/大小限制、跳过与排除）。
+- 验证：fmt、严格 clippy、130 个测试通过，新增覆盖每项设置都存在于配置、各类型
+  解析与显示、写回保留注释与校验失败不写入、快捷键解析/显示/GVariant 转义/识别
+  Askoala 条目、设置命令的切换/表单校验/恢复默认/需重启提示/确认开关。实机只读
+  检查：识别出用户现有的 Alt+Space 条目，Ctrl+Space 报告被 Ulauncher 占用，
+  Super+A 报告被 GNOME 占用。
+- 阻塞：设置页界面与快捷键修改待用户实机验证。
+
 ### 2026-11-25（主题）
 
 - 计划外需求：亮色/暗色主题（参考 Raycast）与自定义主题，设计见 `docs/design.md`

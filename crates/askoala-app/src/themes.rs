@@ -100,6 +100,14 @@ impl ThemeState {
         self.apply();
     }
 
+    /// Follows a changed `config.toml`.
+    pub(crate) fn set_configured(&self, name: &str) {
+        if self.configured() != name {
+            name.clone_into(&mut Self::lock(&self.configured));
+        }
+        self.apply();
+    }
+
     /// Switches theme and saves the choice in config.toml.
     fn select(&self, name: &str) -> Result<(), String> {
         AppConfig::set_theme(&self.paths, name).map_err(|error| error.to_string())?;

@@ -5,6 +5,8 @@
 //! Wayland client cannot do on GNOME: keeping the window out of the Dock and
 //! Alt+Tab (only for a daemon it spawned), centering it, and background blur.
 
+pub mod hotkey;
+
 use std::{
     sync::{Arc, Mutex},
     thread,

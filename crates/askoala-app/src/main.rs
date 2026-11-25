@@ -3,6 +3,7 @@ mod cli;
 mod dbus;
 mod doctor;
 mod plugins;
+mod settings;
 mod themes;
 
 use std::{
@@ -127,15 +128,24 @@ fn run_daemon() -> Result<ExitCode> {
             paster: Arc::new(ShellPaster),
             opener: Arc::new(ShellOpener),
             themes: Arc::clone(&theme_state),
+            settings: {
+                let events = broker.clone();
+                Arc::new(settings::SettingsProvider::new(
+                    &paths,
+                    Arc::new(move |event| {
+                        events.notify(match event {
+                            settings::SettingsEvent::ConfigChanged => DaemonEvent::ConfigChanged,
+                            settings::SettingsEvent::Restart => DaemonEvent::Restart,
+                        });
+                    }),
+                ))
+            },
             appearance: config.appearance.mode,
         },
         Arc::new(move || changed.notify(DaemonEvent::PluginsChanged)),
     ));
-    let clipboard = config
-        .clipboard
-        .record
-        .then(|| start_clipboard_watch(Arc::clone(catalog.clip_stack())))
-        .flatten();
+    // Always listening: Record Clipboard History can be switched on later.
+    let clipboard = start_clipboard_watch(Arc::clone(catalog.clip_stack()));
 
     dbus::start_server(options.supervised, broker.clone())?;
     let watcher = broker.clone();
@@ -153,6 +163,7 @@ fn run_daemon() -> Result<ExitCode> {
             catalog,
             clipboard,
             theme_state,
+            paths,
         )));
         Daemon::attach_extension(&daemon, cx);
         cx.spawn(async move |cx| {
@@ -163,6 +174,11 @@ fn run_daemon() -> Result<ExitCode> {
                     DaemonEvent::ExtensionAppeared => Daemon::attach_extension(&daemon, cx),
                     DaemonEvent::PluginsChanged => daemon.borrow_mut().reload_plugins(),
                     DaemonEvent::ThemeChanged => cx.refresh_windows(),
+                    DaemonEvent::ConfigChanged => Daemon::reload_config(&daemon, cx),
+                    DaemonEvent::Restart => {
+                        info!("restarting on request");
+                        cx.quit();
+                    }
                 });
                 if handled.is_err() {
                     break;
@@ -196,6 +212,9 @@ struct Daemon {
     /// Receives copies from the extension; `None` when recording is off.
     clipboard: Option<ClipboardWatch>,
     themes: Arc<themes::ThemeState>,
+    paths: AppPaths,
+    /// Modification time of `config.toml` when it was last applied.
+    config_modified: Option<std::time::SystemTime>,
 }
 
 struct OpenWindow {
@@ -219,6 +238,7 @@ impl Daemon {
         catalog: Arc<Catalog>,
         clipboard: Option<ClipboardWatch>,
         themes: Arc<themes::ThemeState>,
+        paths: AppPaths,
     ) -> Self {
         Self {
             options,
@@ -230,6 +250,8 @@ impl Daemon {
             catalog,
             clipboard,
             themes,
+            config_modified: config_modified(&paths),
+            paths,
         }
     }
 
@@ -290,7 +312,44 @@ impl Daemon {
         command.respond(response);
     }
 
+    /// Applies `config.toml` again; settings marked "after restart" (plugin
+    /// limits and sandbox) stay as they were until the next start.
+    fn reload_config(daemon: &SharedDaemon, cx: &mut App) {
+        let (config, error) = AppConfig::load_or_default(&daemon.borrow().paths);
+        if let Some(error) = &error {
+            warn!(%error, "invalid configuration; using defaults until it is fixed");
+        }
+        let appearance_changed = {
+            let mut state = daemon.borrow_mut();
+            state.config_modified = config_modified(&state.paths);
+            let options = &mut state.options;
+            options.hide_on_focus_loss = config.window.hide_on_focus_loss;
+            options.restore_query = Duration::from_secs(config.window.restore_query_seconds);
+            options.config_invalid = error.is_some();
+            let changed = options.appearance != config.appearance.mode;
+            options.appearance = config.appearance.mode;
+            state.themes.set_configured(&config.appearance.theme);
+            state
+                .catalog
+                .clip_stack()
+                .set_config(plugins::clip_config(&config.clipboard));
+            changed
+        };
+        if appearance_changed {
+            Self::attach_extension(daemon, cx);
+        }
+        info!("configuration reloaded");
+    }
+
     fn open(daemon: &SharedDaemon, request: &CommandRequest, cx: &mut App) -> Result<()> {
+        // Hand edits to config.toml apply on the next show.
+        let stale = {
+            let state = daemon.borrow();
+            config_modified(&state.paths) != state.config_modified
+        };
+        if stale {
+            Self::reload_config(daemon, cx);
+        }
         let (window_options, query) = {
             let daemon = daemon.borrow();
             // Picks up edits to custom theme files.
@@ -451,6 +510,12 @@ impl AppActivator for ShellActivator {
         info!(desktop_id, %result, "opened application through GNOME Shell");
         Ok(result != "not-found")
     }
+}
+
+fn config_modified(paths: &AppPaths) -> Option<std::time::SystemTime> {
+    std::fs::metadata(paths.config_file())
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 fn start_clipboard_watch(clip_stack: Arc<ClipStack>) -> Option<ClipboardWatch> {

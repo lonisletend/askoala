@@ -5,6 +5,7 @@ mod paths;
 pub mod provider;
 pub mod router;
 pub mod session;
+pub mod settings;
 pub mod sqlite;
 mod state;
 pub use askoala_protocol::view;

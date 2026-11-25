@@ -29,7 +29,7 @@ pub struct Clip {
 
 pub struct History {
     connection: Mutex<Connection>,
-    limits: Limits,
+    limits: Mutex<Limits>,
 }
 
 /// FNV-1a: a stable, dependency-free key for deduplication. Equal hashes
@@ -68,7 +68,7 @@ impl History {
         Self::create(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
-            limits,
+            limits: Mutex::new(limits),
         })
     }
 
@@ -101,7 +101,18 @@ impl History {
 
     #[must_use]
     pub fn limits(&self) -> Limits {
-        self.limits
+        *self
+            .limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// New limits apply from the next copy or prune.
+    pub fn set_limits(&self, limits: Limits) {
+        *self
+            .limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = limits;
     }
 
     /// Adds `text`, or moves an identical entry to the top. Returns false
@@ -111,7 +122,7 @@ impl History {
     ///
     /// Returns the `SQLite` error.
     pub fn record(&self, text: &str, source_app: &str, now: i64) -> rusqlite::Result<bool> {
-        if text.trim().is_empty() || text.len() > self.limits.max_item_bytes {
+        if text.trim().is_empty() || text.len() > self.limits().max_item_bytes {
             return Ok(false);
         }
         let hash = fingerprint(text);
@@ -141,7 +152,7 @@ impl History {
                 )?;
             }
         }
-        Self::prune_in(&transaction, self.limits, now)?;
+        Self::prune_in(&transaction, self.limits(), now)?;
         transaction.commit()?;
         Ok(true)
     }
@@ -165,7 +176,7 @@ impl History {
     ///
     /// Returns the `SQLite` error.
     pub fn prune(&self, now: i64) -> rusqlite::Result<()> {
-        Self::prune_in(&self.connection(), self.limits, now)
+        Self::prune_in(&self.connection(), self.limits(), now)
     }
 
     /// Newest first.

@@ -27,6 +27,7 @@ impl Paster for FakePaster {
 
 fn config() -> ClipConfig {
     ClipConfig {
+        record: true,
         limits: Limits {
             max_items: 100,
             retention_secs: 3600,
