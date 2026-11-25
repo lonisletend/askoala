@@ -388,6 +388,14 @@ fn capability_list(capabilities: &[String]) -> String {
     }
 }
 
+fn commands_label(count: usize) -> String {
+    if count == 1 {
+        "1 command".to_owned()
+    } else {
+        format!("{count} commands")
+    }
+}
+
 fn shortcut_command(id: &str) -> String {
     format!("askoala --toggle --plugin {id}")
 }
@@ -431,6 +439,7 @@ fn ago(at: SystemTime) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one detail pane, field by field")]
 fn plugin_item(status: &PluginStatus, settings: Option<Form>) -> ListItem {
     let manifest = &status.manifest;
     let id = &manifest.id;
@@ -468,12 +477,33 @@ fn plugin_item(status: &PluginStatus, settings: Option<Form>) -> ListItem {
         capability_list(&manifest.capabilities),
     ));
     metadata.push(("Granted".to_owned(), capability_list(&status.granted)));
-    metadata.push(("Shortcut".to_owned(), shortcut_command(id)));
+    body.push_str("\n\nCommands:");
+    for command in &manifest.commands {
+        let aliases = if command.aliases.is_empty() {
+            String::new()
+        } else {
+            format!(" (type {})", command.aliases.join(", "))
+        };
+        let _ = write!(
+            body,
+            "\n• {}{aliases} — {}",
+            command.name,
+            shortcut_command(&manifest.command_id(command))
+        );
+    }
     let _ = write!(body, "\n\nLogs: {}", log_command(id));
+    metadata.push(("Commands".to_owned(), manifest.commands.len().to_string()));
 
     let mut actions = Vec::new();
     if status.enabled {
-        actions.push(Action::open_command(id));
+        // One entry per command; the action panel holds at most 16 actions.
+        for command in manifest.commands.iter().take(6) {
+            actions.push(Action {
+                title: format!("Open {}", command.name),
+                id: format!("open:{}", command.id),
+                ..Action::open_command(manifest.command_id(command))
+            });
+        }
         actions.push(Action::provider("disable", "Disable Plugin"));
         actions.push(Action::provider("restart", "Restart Plugin"));
     } else {
@@ -492,11 +522,13 @@ fn plugin_item(status: &PluginStatus, settings: Option<Form>) -> ListItem {
             Action::provider(format!("grant:{capability}"), format!("Grant {capability}"))
         });
     }
-    actions.push(Action {
-        id: "copy-shortcut".to_owned(),
-        title: "Copy Shortcut Command".to_owned(),
-        ..Action::copy(shortcut_command(id))
-    });
+    if let Some(command) = manifest.commands.first() {
+        actions.push(Action {
+            id: "copy-shortcut".to_owned(),
+            title: format!("Copy Shortcut Command ({})", command.name),
+            ..Action::copy(shortcut_command(&manifest.command_id(command)))
+        });
+    }
     actions.push(Action {
         id: "copy-logs".to_owned(),
         title: "Copy Log Command".to_owned(),
@@ -512,7 +544,11 @@ fn plugin_item(status: &PluginStatus, settings: Option<Form>) -> ListItem {
         title: manifest.name.clone(),
         subtitle: Some(manifest.description.clone()).filter(|text| !text.is_empty()),
         icon: Some(glyph(manifest.icon.as_deref(), &manifest.name)),
-        accessories: vec![manifest.version.clone(), state_label(status).to_owned()],
+        accessories: vec![
+            commands_label(manifest.commands.len()),
+            manifest.version.clone(),
+            state_label(status).to_owned(),
+        ],
         detail: Some(Detail { body, metadata }),
         actions,
     }

@@ -492,7 +492,7 @@ mod tests {
     fn manifest() -> Manifest {
         Manifest::parse(
             "manifest_version = 1\nid = \"llm\"\nname = \"LLM\"\nversion = \"1\"\nprotocol = 1\n\
-             entrypoint = \"bin/llm\"\n\
+             entrypoint = \"bin/llm\"\n[[commands]]\nid = \"main\"\nname = \"Main\"\n\
              [[settings]]\nid = \"url\"\ntitle = \"Gateway\"\ntype = \"text\"\ndefault = \"https://x\"\nrequired = true\n\
              [[settings]]\nid = \"key\"\ntitle = \"API Key\"\ntype = \"secret\"\nrequired = true\n\
              [[settings]]\nid = \"tokens\"\ntitle = \"Tokens\"\ntype = \"number\"\nmin = 1\nmax = 10\n\

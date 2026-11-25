@@ -5,10 +5,15 @@ description = "Counts words and characters of the typed text"
 version = "0.1.0"
 protocol = 1
 entrypoint = "bin/askoala-word-count"
-argument_mode = "required"
-aliases = ["wc"]
 icon = "W"
 capabilities = ["storage"]
+
+# One entry per command; add more [[commands]] for more entries.
+[[commands]]
+id = "count"
+name = "Word Count"
+aliases = ["wc"]
+argument_mode = "required"
 
 # Optional per-plugin setting; the host renders the form and stores it.
 [[settings]]

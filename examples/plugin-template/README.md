@@ -7,15 +7,17 @@ A complete third-party plugin: `wc <text>` counts words and characters, and
 
 1. Copy this directory into a new repository.
 2. In `Cargo.toml`, switch `askoala-plugin-sdk` to the git dependency.
-3. Change `id`, `name`, `aliases` and `entrypoint` in `plugin.toml`, and the
-   package name in `Cargo.toml` to match the entrypoint.
+3. Change `id`, `name` and `entrypoint` in `plugin.toml`, and the package
+   name in `Cargo.toml` to match the entrypoint. Each `[[commands]]` entry is
+   one command in the launcher (`<plugin id>.<command id>`); `Query::command`
+   tells the plugin which one is asked.
 
 ## Build, install, use, remove
 
 ```sh
 ./package                                   # dist/word-count-0.1.0.tar.gz
 askoala plugin install dist/word-count-0.1.0.tar.gz
-askoala --toggle --plugin word-count        # or type "wc hello world"
+askoala --toggle --plugin word-count.count  # or type "wc hello world"
 askoala plugin disable word-count
 askoala plugin uninstall word-count --purge
 ```

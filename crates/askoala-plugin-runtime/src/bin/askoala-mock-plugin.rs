@@ -271,6 +271,16 @@ fn main() -> ExitCode {
                             &[read, format!("net {interfaces}"), format!("home {home}")],
                         );
                     }
+                    "commands" => render(
+                        &out,
+                        query.query_id,
+                        &[format!(
+                            "{} {} pid {}",
+                            query.command,
+                            query.text,
+                            std::process::id()
+                        )],
+                    ),
                     _ => render(&out, query.query_id, &[format!("echo {}", query.text)]),
                 }
             }

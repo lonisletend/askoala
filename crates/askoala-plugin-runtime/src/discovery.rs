@@ -143,7 +143,7 @@ mod tests {
         std::fs::write(
             dir.join("plugin.toml"),
             format!(
-                "manifest_version = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1\"\nprotocol = 1\nentrypoint = \"bin/run\"\n"
+                "manifest_version = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1\"\nprotocol = 1\nentrypoint = \"bin/run\"\n[[commands]]\nid = \"main\"\nname = \"Main\"\n"
             ),
         )
         .unwrap();

@@ -26,6 +26,10 @@ fn greeting_count(host: &Host) -> u64 {
 impl Plugin for Hello {
     #[allow(clippy::too_many_lines, reason = "an example that shows every feature")]
     fn query(&self, text: &str, query: &Query) {
+        if query.command() == "counter" {
+            counter(query);
+            return;
+        }
         // Settings declared in plugin.toml; the host keeps them current.
         let host = query.host();
         let default_name = host.setting_str("name");
@@ -143,7 +147,13 @@ impl Plugin for Hello {
         }
     }
 
-    fn invoke(&self, _item_id: &str, action_id: &str, host: &Host) -> InvokeOutcome {
+    fn invoke(
+        &self,
+        _command: &str,
+        _item_id: &str,
+        action_id: &str,
+        host: &Host,
+    ) -> InvokeOutcome {
         match action_id {
             "greet" => {
                 let count = greeting_count(host) + 1;
@@ -167,7 +177,13 @@ impl Plugin for Hello {
         }
     }
 
-    fn submit(&self, form_id: &str, values: &view::FormValues, host: &Host) -> SubmitResult {
+    fn submit(
+        &self,
+        _command: &str,
+        form_id: &str,
+        values: &view::FormValues,
+        host: &Host,
+    ) -> SubmitResult {
         let error = |field: &str, message: &str| SubmitResult {
             outcome: InvokeOutcome::KeepOpen,
             errors: [(field.to_owned(), message.to_owned())].into(),
@@ -190,6 +206,25 @@ impl Plugin for Hello {
             errors: std::collections::BTreeMap::new(),
         }
     }
+}
+
+/// The `counter` command: same process and storage as `greet`.
+fn counter(query: &Query) {
+    let count = greeting_count(query.host());
+    let item = ListItem {
+        id: "counter".to_owned(),
+        title: format!("Greeted {count} times"),
+        subtitle: Some("Enter resets the counter".to_owned()),
+        actions: vec![Action::provider("reset", "Reset Counter")],
+        ..ListItem::default()
+    };
+    query.render(
+        Some(View::List(ListView {
+            items: vec![item],
+            ..ListView::default()
+        })),
+        Status::Ready,
+    );
 }
 
 fn main() -> ExitCode {

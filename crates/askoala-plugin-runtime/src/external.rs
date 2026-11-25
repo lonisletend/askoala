@@ -28,7 +28,7 @@ use askoala_protocol::{
     framing::{FrameError, read_frame, write_frame},
     limits::MAX_ACTIONS,
     limits::check_view,
-    manifest::{Manifest, capability},
+    manifest::{CommandSpec, Manifest, capability},
     message::{
         CancelParams, HostCallParams, Incoming, InitializeParams, InitializeResult, InvokeOutcome,
         InvokeParams, InvokeResult, Message, PROTOCOL_VERSION, QueryParams, RenderParams, RpcError,
@@ -307,25 +307,8 @@ impl Drop for ExternalPlugin {
     }
 }
 
-impl Provider for ExternalPlugin {
-    fn info(&self) -> CommandInfo {
-        let manifest = &self.inner.manifest;
-        CommandInfo {
-            id: manifest.id.clone(),
-            name: manifest.name.clone(),
-            description: manifest.description.clone(),
-            aliases: manifest.aliases.clone(),
-            argument_mode: manifest.argument_mode,
-            icon: Some(Icon::Glyph(
-                manifest
-                    .icon
-                    .clone()
-                    .unwrap_or_else(|| manifest.name.chars().take(1).collect()),
-            )),
-        }
-    }
-
-    fn query(&self, text: &str, cx: &QueryContext) {
+impl ExternalPlugin {
+    fn query(&self, command: &str, text: &str, cx: &QueryContext) {
         // Required settings come first; the plugin is not asked until then.
         let missing = self.missing_settings();
         if !missing.is_empty() {
@@ -351,18 +334,20 @@ impl Provider for ExternalPlugin {
         connection.notify(
             method::QUERY,
             QueryParams {
+                command: command.to_owned(),
                 query_id: cx.query_id(),
                 text: text.to_owned(),
             },
         );
     }
 
-    fn invoke(&self, item_id: &str, action_id: &str) -> ActionOutcome {
+    fn invoke(&self, command: &str, item_id: &str, action_id: &str) -> ActionOutcome {
         let result = Inner::connection(&self.inner, None).and_then(|connection| {
             connection
                 .request(
                     method::INVOKE,
                     InvokeParams {
+                        command: command.to_owned(),
                         item_id: item_id.to_owned(),
                         action_id: action_id.to_owned(),
                     },
@@ -384,7 +369,7 @@ impl Provider for ExternalPlugin {
         }
     }
 
-    fn submit(&self, form_id: &str, values: &FormValues) -> FormOutcome {
+    fn submit(&self, command: &str, form_id: &str, values: &FormValues) -> FormOutcome {
         if form_id == SETTINGS_FORM {
             return match self.save_settings(values) {
                 Ok(()) => FormOutcome::done(ActionOutcome::Refresh),
@@ -399,6 +384,7 @@ impl Provider for ExternalPlugin {
                 .request(
                     method::SUBMIT,
                     SubmitParams {
+                        command: command.to_owned(),
                         form_id: form_id.to_owned(),
                         values: values.clone(),
                     },
@@ -427,6 +413,73 @@ impl Provider for ExternalPlugin {
                 )
             }
         }
+    }
+}
+
+/// One `[[commands]]` entry of a plugin; all of them share the plugin's
+/// process, settings, storage and grants.
+pub struct ExternalCommand {
+    plugin: Arc<ExternalPlugin>,
+    command: CommandSpec,
+}
+
+impl ExternalCommand {
+    #[must_use]
+    pub fn plugin(&self) -> &Arc<ExternalPlugin> {
+        &self.plugin
+    }
+}
+
+impl ExternalPlugin {
+    /// One provider per declared command.
+    #[must_use]
+    pub fn commands(self: &Arc<Self>) -> Vec<ExternalCommand> {
+        self.inner
+            .manifest
+            .commands
+            .iter()
+            .map(|command| ExternalCommand {
+                plugin: Arc::clone(self),
+                command: command.clone(),
+            })
+            .collect()
+    }
+}
+
+impl Provider for ExternalCommand {
+    fn info(&self) -> CommandInfo {
+        let manifest = &self.plugin.inner.manifest;
+        let command = &self.command;
+        CommandInfo {
+            id: manifest.command_id(command),
+            name: command.name.clone(),
+            description: if command.description.is_empty() {
+                manifest.description.clone()
+            } else {
+                command.description.clone()
+            },
+            aliases: command.aliases.clone(),
+            argument_mode: command.argument_mode,
+            icon: Some(Icon::Glyph(
+                command
+                    .icon
+                    .clone()
+                    .or_else(|| manifest.icon.clone())
+                    .unwrap_or_else(|| command.name.chars().take(1).collect()),
+            )),
+        }
+    }
+
+    fn query(&self, text: &str, cx: &QueryContext) {
+        self.plugin.query(&self.command.id, text, cx);
+    }
+
+    fn invoke(&self, item_id: &str, action_id: &str) -> ActionOutcome {
+        self.plugin.invoke(&self.command.id, item_id, action_id)
+    }
+
+    fn submit(&self, form_id: &str, values: &FormValues) -> FormOutcome {
+        self.plugin.submit(&self.command.id, form_id, values)
     }
 }
 

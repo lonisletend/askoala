@@ -17,7 +17,7 @@ use askoala_plugin_runtime::{
 fn manifest(id: &str, version: &str, capabilities: &str) -> String {
     format!(
         "manifest_version = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\n\
-         protocol = 1\nentrypoint = \"bin/run\"\ncapabilities = [{capabilities}]\n"
+         protocol = 1\nentrypoint = \"bin/run\"\ncapabilities = [{capabilities}]\n[[commands]]\nid = \"main\"\nname = \"Main\"\n"
     )
 }
 

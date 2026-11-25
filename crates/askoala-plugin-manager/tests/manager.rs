@@ -22,7 +22,7 @@ fn package(dir: &Path) {
     fs::write(
         dir.join("plugin.toml"),
         "manifest_version = 1\nid = \"weather\"\nname = \"Weather\"\nversion = \"1.2\"\n\
-         protocol = 1\nentrypoint = \"bin/run\"\ncapabilities = [\"storage\"]\n",
+         protocol = 1\nentrypoint = \"bin/run\"\ncapabilities = [\"storage\"]\n[[commands]]\nid = \"main\"\nname = \"Main\"\n",
     )
     .unwrap();
     fs::write(dir.join("bin/run"), "#!/bin/sh\n").unwrap();
@@ -111,11 +111,11 @@ fn installs_from_a_typed_path_then_manages_the_plugin() {
     assert_eq!(items(&manager, &path)[0].title, "Reinstall Weather 1.2");
 
     let weather = &items(&manager, "weath")[0];
-    assert_eq!(weather.accessories, ["1.2", "Enabled"]);
+    assert_eq!(weather.accessories, ["1 command", "1.2", "Enabled"]);
     assert_eq!(
         action_ids(weather),
         [
-            "open-command",
+            "open:main",
             "disable",
             "restart",
             "revoke:storage",
@@ -133,7 +133,7 @@ fn installs_from_a_typed_path_then_manages_the_plugin() {
 
     manager.invoke(&weather.id, "disable");
     let weather = &items(&manager, "weather")[1];
-    assert_eq!(weather.accessories, ["1.2", "Disabled"]);
+    assert_eq!(weather.accessories, ["1 command", "1.2", "Disabled"]);
     assert_eq!(action_ids(weather)[0], "enable");
     assert!(host.providers().is_empty());
 

@@ -57,7 +57,7 @@ impl Plugin for WordCount {
         );
     }
 
-    fn invoke(&self, _item_id: &str, action_id: &str, host: &Host) -> InvokeOutcome {
+    fn invoke(&self, _command: &str, _item_id: &str, action_id: &str, host: &Host) -> InvokeOutcome {
         if action_id != "count-copy" {
             return InvokeOutcome::Close;
         }

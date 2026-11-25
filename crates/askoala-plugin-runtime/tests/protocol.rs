@@ -14,13 +14,18 @@ use askoala_core::{
     provider::{ActionOutcome, Provider, QueryContext},
     view::{Status, View, ViewUpdate},
 };
-use askoala_plugin_runtime::{ExternalPlugin, RuntimeConfig};
+use askoala_plugin_runtime::{ExternalCommand, ExternalPlugin, RuntimeConfig};
 use askoala_protocol::manifest::Manifest;
 use tempfile::TempDir;
 
+/// Tests talk to the plugin through its only command.
+fn first_command(plugin: ExternalPlugin) -> ExternalCommand {
+    Arc::new(plugin).commands().remove(0)
+}
+
 struct Fixture {
     dir: TempDir,
-    plugin: ExternalPlugin,
+    plugin: ExternalCommand,
     latest: Arc<AtomicU64>,
     updates: Arc<Mutex<Vec<ViewUpdate>>>,
 }
@@ -52,7 +57,7 @@ fn fixture_with_grants(mode: &str, declared: &[&str], granted: &[&str]) -> Fixtu
         .join(", ");
     let manifest = Manifest::parse(&format!(
         "manifest_version = 1\nid = \"mock\"\nname = \"Mock\"\nversion = \"1\"\nprotocol = 1\n\
-         entrypoint = \"bin/mock\"\ncapabilities = [{capabilities}]\n"
+         entrypoint = \"bin/mock\"\ncapabilities = [{capabilities}]\n[[commands]]\nid = \"main\"\nname = \"Main\"\n"
     ))
     .unwrap();
     let config = RuntimeConfig {
@@ -66,7 +71,7 @@ fn fixture_with_grants(mode: &str, declared: &[&str], granted: &[&str]) -> Fixtu
         },
     };
     Fixture {
-        plugin: ExternalPlugin::new(
+        plugin: first_command(ExternalPlugin::new(
             dir.path().to_owned(),
             manifest,
             &granted
@@ -74,7 +79,7 @@ fn fixture_with_grants(mode: &str, declared: &[&str], granted: &[&str]) -> Fixtu
                 .map(|&capability| capability.to_owned())
                 .collect::<Vec<_>>(),
             &config,
-        ),
+        )),
         dir,
         latest: Arc::new(AtomicU64::new(0)),
         updates: Arc::default(),
@@ -131,11 +136,11 @@ fn renders_query_results_and_stays_running() {
     let fx = fixture("normal", &[]);
     fx.query(1, "hello");
     assert_eq!(titles(&fx.wait(1)), ["echo hello"]);
-    let pid = fx.plugin.pid().unwrap();
+    let pid = fx.plugin.plugin().pid().unwrap();
     fx.query(2, "again");
     assert_eq!(titles(&fx.wait(2)), ["echo again"]);
     assert_eq!(
-        fx.plugin.pid(),
+        fx.plugin.plugin().pid(),
         Some(pid),
         "one process serves many queries"
     );
@@ -193,21 +198,21 @@ fn restart_skips_backoff_and_retire_stops_for_good() {
     let fx = fixture("crash_on_query", &[]);
     fx.query(1, "x");
     assert!(error(&fx.wait(1)).contains("exited"));
-    let health = fx.plugin.health();
+    let health = fx.plugin.plugin().health();
     assert_eq!(health.recent_crashes, 1);
     assert!(health.errors[0].1.contains("exited"), "{health:?}");
 
-    fx.plugin.restart();
-    assert_eq!(fx.plugin.health().recent_crashes, 0);
+    fx.plugin.plugin().restart();
+    assert_eq!(fx.plugin.plugin().health().recent_crashes, 0);
     let started = Instant::now();
     fx.query(2, "x");
     assert!(error(&fx.wait(2)).contains("exited"));
     assert!(started.elapsed() < Duration::from_millis(900), "no backoff");
 
-    fx.plugin.retire();
+    fx.plugin.plugin().retire();
     fx.query(3, "x");
     assert!(error(&fx.wait(3)).contains("disabled or removed"));
-    assert_eq!(fx.plugin.pid(), None);
+    assert_eq!(fx.plugin.plugin().pid(), None);
 }
 
 #[test]
@@ -240,7 +245,7 @@ fn invalid_json_ends_the_plugin() {
     let fx = fixture("invalid_json", &[]);
     fx.query(1, "x");
     assert!(error(&fx.wait(1)).contains("invalid JSON-RPC"));
-    assert_eq!(fx.plugin.pid(), None);
+    assert_eq!(fx.plugin.plugin().pid(), None);
 }
 
 #[test]
@@ -255,7 +260,7 @@ fn oversized_view_is_shown_as_error_but_plugin_survives() {
     let fx = fixture("too_many_items", &[]);
     fx.query(1, "x");
     assert!(error(&fx.wait(1)).contains("oversized view"));
-    assert!(fx.plugin.pid().is_some());
+    assert!(fx.plugin.plugin().pid().is_some());
 }
 
 #[test]
@@ -324,7 +329,7 @@ fn sandboxed_with(
         .join(", ");
     let manifest = Manifest::parse(&format!(
         "manifest_version = 1\nid = \"mock\"\nname = \"Mock\"\nversion = \"1\"\nprotocol = 1\n\
-         entrypoint = \"bin/mock\"\ncapabilities = [{capabilities}]\n"
+         entrypoint = \"bin/mock\"\ncapabilities = [{capabilities}]\n[[commands]]\nid = \"main\"\nname = \"Main\"\n"
     ))
     .unwrap();
     let config = RuntimeConfig {
@@ -339,7 +344,12 @@ fn sandboxed_with(
         .map(|&capability| capability.to_owned())
         .collect();
     Fixture {
-        plugin: ExternalPlugin::new(dir.path().to_owned(), manifest, &granted, &config),
+        plugin: first_command(ExternalPlugin::new(
+            dir.path().to_owned(),
+            manifest,
+            &granted,
+            &config,
+        )),
         dir,
         latest: Arc::new(AtomicU64::new(0)),
         updates: Arc::default(),
@@ -403,7 +413,11 @@ fn memory_limit_stops_a_runaway_plugin() {
     );
     fx.query(1, "x");
     assert!(error(&fx.wait(1)).contains("exited"));
-    assert_eq!(fx.plugin.health().recent_crashes, 1, "counts as a crash");
+    assert_eq!(
+        fx.plugin.plugin().health().recent_crashes,
+        1,
+        "counts as a crash"
+    );
 }
 
 /// `--die-with-parent` follows the forking *thread*; the daemon queries
@@ -420,10 +434,10 @@ fn sandboxed_plugin_outlives_the_thread_that_started_it() {
         .unwrap();
     fx.wait(1);
     std::thread::sleep(Duration::from_millis(300));
-    assert!(fx.plugin.pid().is_some(), "still running");
+    assert!(fx.plugin.plugin().pid().is_some(), "still running");
     fx.query(2, "/nonexistent");
     fx.wait(2);
-    assert_eq!(fx.plugin.health().recent_crashes, 0);
+    assert_eq!(fx.plugin.plugin().health().recent_crashes, 0);
 }
 
 #[test]
@@ -455,7 +469,7 @@ fn settings_fixture(mode: &str) -> Fixture {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let manifest = Manifest::parse(
         "manifest_version = 1\nid = \"mock\"\nname = \"Mock\"\nversion = \"1\"\nprotocol = 1\n\
-         entrypoint = \"bin/mock\"\n[[settings]]\nid = \"token\"\ntitle = \"Token\"\ntype = \"secret\"\nrequired = true\n",
+         entrypoint = \"bin/mock\"\n[[commands]]\nid = \"main\"\nname = \"Main\"\n[[settings]]\nid = \"token\"\ntitle = \"Token\"\ntype = \"secret\"\nrequired = true\n",
     )
     .unwrap();
     let config = RuntimeConfig {
@@ -469,7 +483,12 @@ fn settings_fixture(mode: &str) -> Fixture {
         },
     };
     Fixture {
-        plugin: ExternalPlugin::new(dir.path().to_owned(), manifest, &[], &config),
+        plugin: first_command(ExternalPlugin::new(
+            dir.path().to_owned(),
+            manifest,
+            &[],
+            &config,
+        )),
         dir,
         latest: Arc::new(AtomicU64::new(0)),
         updates: Arc::default(),
@@ -491,7 +510,7 @@ fn required_settings_gate_queries_then_update_live_or_by_restart() {
         fx.query(1, "");
         let setup = fx.wait(1);
         assert_eq!(titles(&setup), ["Set up Mock"], "{mode}");
-        assert_eq!(fx.plugin.pid(), None, "not started before setup");
+        assert_eq!(fx.plugin.plugin().pid(), None, "not started before setup");
 
         assert!(
             fx.plugin
@@ -508,7 +527,7 @@ fn required_settings_gate_queries_then_update_live_or_by_restart() {
         fx.query(2, "");
         let first = titles(&fx.wait(2));
         assert!(first[0].starts_with("token one"), "{first:?}");
-        let pid = fx.plugin.pid();
+        let pid = fx.plugin.plugin().pid();
         match &fx.wait(2).view {
             Some(View::List(list)) => {
                 assert_eq!(list.items[0].actions.last().unwrap().id, "askoala:settings");
@@ -522,9 +541,88 @@ fn required_settings_gate_queries_then_update_live_or_by_restart() {
         let second = titles(&fx.wait(3));
         assert!(second[0].starts_with("token two"), "{mode}: {second:?}");
         assert_eq!(
-            fx.plugin.pid() == pid,
+            fx.plugin.plugin().pid() == pid,
             live,
             "{mode}: live keeps the process"
         );
     }
+}
+
+#[test]
+fn commands_share_one_process_and_tell_the_plugin_which_was_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    let script = dir.path().join("bin/mock");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec '{}' commands\n",
+            env!("CARGO_BIN_EXE_askoala-mock-plugin")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = Manifest::parse(
+        "manifest_version = 1\nid = \"llm\"\nname = \"LLM\"\nversion = \"1\"\nprotocol = 1\n\
+         entrypoint = \"bin/mock\"\nicon = \"L\"\n\
+         [[commands]]\nid = \"ask\"\nname = \"Ask AI\"\naliases = [\"ai\"]\n\
+         [[commands]]\nid = \"translate\"\nname = \"Translate\"\nargument_mode = \"required\"\nicon = \"T\"\n",
+    )
+    .unwrap();
+    let config = RuntimeConfig {
+        host_version: "test".to_owned(),
+        data_dir: dir.path().join("data"),
+        config_dir: dir.path().join("config"),
+        secrets: Arc::new(askoala_plugin_runtime::settings::MemorySecrets::default()),
+        sandbox: askoala_plugin_runtime::SandboxConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    };
+    let plugin = Arc::new(ExternalPlugin::new(
+        dir.path().to_owned(),
+        manifest,
+        &[],
+        &config,
+    ));
+    let commands = plugin.commands();
+    let infos: Vec<_> = commands.iter().map(Provider::info).collect();
+    assert_eq!(infos[0].id, "llm.ask");
+    assert_eq!(infos[0].aliases, ["ai"]);
+    assert_eq!(infos[1].id, "llm.translate");
+    assert_eq!(
+        infos[1].argument_mode,
+        askoala_core::provider::ArgumentMode::Required
+    );
+    assert_eq!(
+        infos[0].icon,
+        Some(askoala_core::view::Icon::Glyph("L".to_owned())),
+        "plugin icon"
+    );
+    assert_eq!(
+        infos[1].icon,
+        Some(askoala_core::view::Icon::Glyph("T".to_owned())),
+        "own icon"
+    );
+
+    let mut answers = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        let fx = Fixture {
+            plugin: plugin.commands().remove(index),
+            dir: tempfile::tempdir().unwrap(),
+            latest: Arc::new(AtomicU64::new(0)),
+            updates: Arc::default(),
+        };
+        let _ = command;
+        fx.query(1, "hi");
+        answers.push(titles(&fx.wait(1))[0].clone());
+    }
+    assert!(answers[0].starts_with("ask hi pid "), "{answers:?}");
+    assert!(answers[1].starts_with("translate hi pid "), "{answers:?}");
+    let pid = |answer: &str| answer.rsplit(' ').next().unwrap().to_owned();
+    assert_eq!(
+        pid(&answers[0]),
+        pid(&answers[1]),
+        "one process for both commands"
+    );
 }

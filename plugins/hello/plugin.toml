@@ -5,10 +5,25 @@ description = "Example external plugin: list, detail, streaming, storage"
 version = "0.1.0"
 protocol = 1
 entrypoint = "bin/askoala-hello"
-argument_mode = "optional"
-aliases = ["hi"]
 icon = "H"
 capabilities = ["storage"]
+
+# Each command is its own entry in the search, with its own aliases and
+# shortcut (askoala --toggle --plugin hello.counter). They share one process,
+# the settings below and storage.
+[[commands]]
+id = "greet"
+name = "Hello"
+description = "Greets someone; shows lists, details, streaming and forms"
+aliases = ["hi"]
+
+[[commands]]
+id = "counter"
+name = "Greeting Counter"
+description = "Shows and resets how often Hello greeted"
+aliases = ["hic"]
+argument_mode = "none"
+icon = "#"
 
 # Per-plugin settings, rendered by Askoala ("Plugin Settings…" in the
 # action panel). Secrets go to the system keyring.

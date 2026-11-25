@@ -167,13 +167,14 @@ impl PluginHost {
         *lock(&self.problems) = discovery.problems;
     }
 
-    /// Enabled plugins, in discovery order.
+    /// Commands of enabled plugins, in discovery and declaration order.
     #[must_use]
     pub fn providers(&self) -> Vec<Arc<dyn Provider>> {
         lock(&self.entries)
             .iter()
             .filter_map(|entry| entry.plugin.clone())
-            .map(|plugin| plugin as Arc<dyn Provider>)
+            .flat_map(|plugin| plugin.commands())
+            .map(|command| Arc::new(command) as Arc<dyn Provider>)
             .collect()
     }
 

@@ -307,6 +307,21 @@ cargo test --workspace --all-features
 
 日志按倒序维护。每条必须说明阶段、变化、验证结果和遗留问题。
 
+### 2026-11-25（插件多命令）
+
+- 计划外需求：一个插件提供多个命令。不保留旧写法：顶层 `aliases`/`argument_mode`
+  移除，改为必填的 `[[commands]]`（1–16 个，id 与别名在插件内唯一）。
+- 完成：manifest `CommandSpec` 与 `command_id`；`query`/`invoke`/`submit` 带
+  `command`；运行时每个命令一个 `ExternalCommand` provider，共用同一
+  `ExternalPlugin` 进程、设置、存储与授权；`PluginHost::providers` 展开所有命令；
+  SDK `Query::command`，`invoke`/`submit` 增加 `command` 参数；`plugin` 命令显示
+  命令数、列出各命令及快捷键并逐个提供打开动作；hello 拆为 `hello.greet` 与
+  `hello.counter`，模板改为 `word-count.count`。
+- 验证：fmt、严格 clippy、136 个测试通过，新增覆盖多命令解析、重复 id/别名与空
+  名称拒绝、缺少 `[[commands]]` 拒绝、两个命令的 id/别名/参数模式/图标继承、
+  两个命令共用同一进程且插件收到正确的命令名。
+- 阻塞：多命令在启动器中的表现待用户实机验证。
+
 ### 2026-11-25（插件设置）
 
 - 计划外需求：插件级设置（为大模型类插件的网关 URL、模型、API Key 做准备）。先调研

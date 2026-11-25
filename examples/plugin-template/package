@@ -4,9 +4,11 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-id=$(sed -n 's/^id = "\(.*\)"/\1/p' plugin.toml)
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' plugin.toml)
-entrypoint=$(sed -n 's/^entrypoint = "\(.*\)"/\1/p' plugin.toml)
+# Top-level keys only: [[commands]] and [[settings]] have their own `id`.
+top() { sed -n '/^\[/q; s/^'"$1"' = "\(.*\)"/\1/p' plugin.toml; }
+id=$(top id)
+version=$(top version)
+entrypoint=$(top entrypoint)
 
 cargo build --release
 stage=$(mktemp -d)

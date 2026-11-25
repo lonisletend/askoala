@@ -1,6 +1,8 @@
 //! Write Askoala plugins in Rust.
 //!
-//! Implement [`Plugin`] and call [`run`] from `main`. The SDK speaks protocol
+//! Implement [`Plugin`] and call [`run`] from `main`. A plugin offers one or
+//! more commands (`[[commands]]` in `plugin.toml`); [`Query::command`] says
+//! which one is asked. The SDK speaks protocol
 //! v1 on stdin/stdout (`docs/design.md` section 6.3); write logs to stderr,
 //! never to stdout.
 //!
@@ -11,7 +13,11 @@
 //!
 //! impl Plugin for Hello {
 //!     fn query(&self, text: &str, query: &Query) {
-//!         let item = ListItem { id: "1".into(), title: format!("Hello {text}"), ..ListItem::default() };
+//!         let title = match query.command() {
+//!             "shout" => format!("HELLO {}", text.to_uppercase()),
+//!             _ => format!("Hello {text}"),
+//!         };
+//!         let item = ListItem { id: "1".into(), title, ..ListItem::default() };
 //!         query.render(Some(View::List(ListView { items: vec![item], ..ListView::default() })), Status::Ready);
 //!     }
 //! }
@@ -60,7 +66,14 @@ pub trait Plugin: Send + Sync + 'static {
     fn query(&self, text: &str, query: &Query);
 
     /// Runs an action of kind `provider` from a rendered item.
-    fn invoke(&self, _item_id: &str, _action_id: &str, _host: &Host) -> InvokeOutcome {
+    /// `command` is the command whose view the item came from.
+    fn invoke(
+        &self,
+        _command: &str,
+        _item_id: &str,
+        _action_id: &str,
+        _host: &Host,
+    ) -> InvokeOutcome {
         InvokeOutcome::Close
     }
 
@@ -71,7 +84,13 @@ pub trait Plugin: Send + Sync + 'static {
 
     /// Handles a form opened by an action of kind `form`. Return errors by
     /// field id (`""` for the whole form) to keep it open.
-    fn submit(&self, _form_id: &str, _values: &view::FormValues, _host: &Host) -> SubmitResult {
+    fn submit(
+        &self,
+        _command: &str,
+        _form_id: &str,
+        _values: &view::FormValues,
+        _host: &Host,
+    ) -> SubmitResult {
         SubmitResult {
             outcome: InvokeOutcome::KeepOpen,
             errors: [(
@@ -202,12 +221,19 @@ impl Host {
 /// One query from the host.
 pub struct Query {
     id: u64,
+    command: String,
     latest: Arc<AtomicU64>,
     output: Output,
     host: Host,
 }
 
 impl Query {
+    /// The command being queried, as declared in `[[commands]]`.
+    #[must_use]
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
     #[must_use]
     pub fn id(&self) -> u64 {
         self.id
@@ -312,7 +338,12 @@ impl<P: Plugin> Dispatcher<P> {
                 let output = self.output.clone();
                 thread::spawn(move || {
                     let result = params::<InvokeParams>(value).map(|invoke| {
-                        let outcome = plugin.invoke(&invoke.item_id, &invoke.action_id, &host);
+                        let outcome = plugin.invoke(
+                            &invoke.command,
+                            &invoke.item_id,
+                            &invoke.action_id,
+                            &host,
+                        );
                         json!(InvokeResult { outcome })
                     });
                     output.send(&Message::response(id, result));
@@ -324,8 +355,14 @@ impl<P: Plugin> Dispatcher<P> {
                 let host = self.host.clone();
                 let output = self.output.clone();
                 thread::spawn(move || {
-                    let result = params::<SubmitParams>(value)
-                        .map(|submit| json!(plugin.submit(&submit.form_id, &submit.values, &host)));
+                    let result = params::<SubmitParams>(value).map(|submit| {
+                        json!(plugin.submit(
+                            &submit.command,
+                            &submit.form_id,
+                            &submit.values,
+                            &host
+                        ))
+                    });
                     output.send(&Message::response(id, result));
                 });
                 return true;
@@ -374,6 +411,7 @@ impl<P: Plugin> Dispatcher<P> {
                     let plugin = Arc::clone(&self.plugin);
                     let cx = Query {
                         id: query.query_id,
+                        command: query.command,
                         latest: Arc::clone(&self.latest),
                         output: self.output.clone(),
                         host: self.host.clone(),

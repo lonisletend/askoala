@@ -45,19 +45,39 @@ pub struct Manifest {
     pub protocol: u32,
     /// Executable, relative to the plugin directory.
     pub entrypoint: PathBuf,
-    #[serde(default)]
-    pub argument_mode: ArgumentMode,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    /// One or two characters shown as the command icon.
+    /// One or two characters; the default icon of every command.
     #[serde(default)]
     pub icon: Option<String>,
+    /// What the plugin offers in the launcher, declared as `[[commands]]`.
+    /// The host registers each as `<plugin id>.<command id>`.
+    pub commands: Vec<CommandSpec>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// Per-plugin settings the host renders and stores.
     #[serde(default)]
     pub settings: Vec<SettingSpec>,
 }
+
+/// One command of a plugin, declared as `[[commands]]`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandSpec {
+    /// Unique within the plugin; lowercase letters, digits and '-'.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Typed in the root search before an argument, e.g. `tr hello`.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub argument_mode: ArgumentMode,
+    /// Overrides the plugin icon.
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+pub const MAX_COMMANDS: usize = 16;
 
 /// One plugin setting, declared as `[[settings]]` in `plugin.toml`.
 /// Unknown keys are ignored here: serde cannot reject them on a struct
@@ -135,6 +155,8 @@ pub enum ManifestError {
     Capability(String),
     #[error("name must not be empty")]
     EmptyName,
+    #[error("command {id:?}: {problem}")]
+    Command { id: String, problem: String },
     #[error("setting {id:?}: {problem}")]
     Setting { id: String, problem: String },
 }
@@ -171,12 +193,10 @@ impl Manifest {
             return Err(ManifestError::Protocol(self.protocol));
         }
         identifier("id", &self.id)?;
-        for alias in &self.aliases {
-            identifier("alias", alias)?;
-        }
         if self.name.trim().is_empty() {
             return Err(ManifestError::EmptyName);
         }
+        self.validate_commands()?;
         let inside = self.entrypoint.components().count() > 0
             && self
                 .entrypoint
@@ -198,6 +218,46 @@ impl Manifest {
 }
 
 impl Manifest {
+    /// The id the host registers `command` under.
+    #[must_use]
+    pub fn command_id(&self, command: &CommandSpec) -> String {
+        format!("{}.{}", self.id, command.id)
+    }
+
+    fn validate_commands(&self) -> Result<(), ManifestError> {
+        let problem = |id: &str, problem: &str| ManifestError::Command {
+            id: id.to_owned(),
+            problem: problem.to_owned(),
+        };
+        if self.commands.is_empty() || self.commands.len() > MAX_COMMANDS {
+            return Err(problem(
+                "",
+                &format!("declare 1–{MAX_COMMANDS} [[commands]]"),
+            ));
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut aliases = std::collections::HashSet::new();
+        for command in &self.commands {
+            identifier("command id", &command.id)?;
+            if !ids.insert(&command.id) {
+                return Err(problem(&command.id, "declared twice"));
+            }
+            if command.name.trim().is_empty() {
+                return Err(problem(&command.id, "name must not be empty"));
+            }
+            for alias in &command.aliases {
+                identifier("alias", alias)?;
+                if !aliases.insert(alias) {
+                    return Err(problem(
+                        &command.id,
+                        &format!("alias {alias:?} is used twice"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_settings(&self) -> Result<(), ManifestError> {
         let problem = |id: &str, problem: &str| ManifestError::Setting {
             id: id.to_owned(),
@@ -286,9 +346,17 @@ name = "Hello"
 version = "0.1.0"
 protocol = 1
 entrypoint = "bin/askoala-hello"
+capabilities = ["storage"]
+
+[[commands]]
+id = "greet"
+name = "Greet"
 argument_mode = "required"
 aliases = ["hi"]
-capabilities = ["storage"]
+
+[[commands]]
+id = "count"
+name = "Count"
 "#;
 
     fn with(replace: &str, by: &str) -> Result<Manifest, ManifestError> {
@@ -298,7 +366,9 @@ capabilities = ["storage"]
     #[test]
     fn parses_a_valid_manifest() {
         let manifest = Manifest::parse(VALID).unwrap();
-        assert_eq!(manifest.argument_mode, ArgumentMode::Required);
+        assert_eq!(manifest.commands[0].argument_mode, ArgumentMode::Required);
+        assert_eq!(manifest.commands[1].argument_mode, ArgumentMode::Optional);
+        assert_eq!(manifest.command_id(&manifest.commands[1]), "hello.count");
         assert_eq!(manifest.capabilities, ["storage"]);
     }
 
@@ -333,11 +403,29 @@ capabilities = ["storage"]
             with("protocol = 1", "protocol = 1\nextra = 1"),
             Err(ManifestError::Parse(_))
         ));
+        for (from, to) in [
+            (r#"id = "count""#, r#"id = "greet""#),
+            (r#"name = "Count""#, r#"name = "Count"\naliases = ["hi"]"#),
+            (r#"name = "Count""#, r#"name = " ""#),
+            (r#"id = "count""#, r#"id = "Count""#),
+        ] {
+            assert!(with(from, to).is_err(), "{to}");
+        }
+        let none = VALID[..VALID.find("[[commands]]").unwrap()].to_owned();
+        assert!(matches!(
+            Manifest::parse(&none),
+            Err(ManifestError::Parse(_))
+        ));
+        let empty = format!("{none}commands = []\n");
+        assert!(matches!(
+            Manifest::parse(&empty),
+            Err(ManifestError::Command { .. })
+        ));
     }
 
     #[test]
     fn parses_and_checks_settings() {
-        let base = "manifest_version = 1\nid = \"llm\"\nname = \"LLM\"\nversion = \"1\"\nprotocol = 1\nentrypoint = \"bin/llm\"\n";
+        let base = "manifest_version = 1\nid = \"llm\"\nname = \"LLM\"\nversion = \"1\"\nprotocol = 1\nentrypoint = \"bin/llm\"\n[[commands]]\nid = \"ask\"\nname = \"Ask\"\n";
         let manifest = Manifest::parse(&format!(
             "{base}[[settings]]\nid = \"gateway_url\"\ntitle = \"Gateway\"\ntype = \"text\"\ndefault = \"https://x\"\nrequired = true\n\
              [[settings]]\nid = \"api_key\"\ntitle = \"API Key\"\ntype = \"secret\"\n\

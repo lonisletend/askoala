@@ -222,6 +222,8 @@ pub struct InitializeResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryParams {
+    /// Command id within the plugin, as declared in `[[commands]]`.
+    pub command: String,
     pub query_id: u64,
     pub text: String,
 }
@@ -233,6 +235,8 @@ pub struct CancelParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvokeParams {
+    /// Command id within the plugin, as declared in `[[commands]]`.
+    pub command: String,
     pub item_id: String,
     pub action_id: String,
 }
@@ -252,6 +256,8 @@ pub struct InvokeResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitParams {
+    /// Command id within the plugin, as declared in `[[commands]]`.
+    pub command: String,
     pub form_id: String,
     pub values: crate::view::FormValues,
 }

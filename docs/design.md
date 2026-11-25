@@ -263,13 +263,30 @@ description = "Example plugin"
 version = "0.1.0"
 protocol = 1
 entrypoint = "bin/askoala-hello"
-argument_mode = "optional" # none | optional | required
-aliases = ["hi"]
-icon = "H"                 # glyph；P4 起支持图标文件
+icon = "H"                 # 命令的默认图标
 capabilities = ["storage"]
+
+[[commands]]               # 1–16 个；宿主注册为 <插件 id>.<命令 id>
+id = "greet"
+name = "Hello"
+aliases = ["hi"]
+argument_mode = "optional" # none | optional | required
+
+[[commands]]
+id = "counter"
+name = "Greeting Counter"
+aliases = ["hic"]
+argument_mode = "none"
+icon = "#"                 # 覆盖插件图标
 ```
 
-校验规则：`id` 为小写字母、数字和 `-`，不能与内置命令重名；`entrypoint` 必须
+一个插件可声明多个命令（2026-11-25 起，不兼容旧的顶层 `aliases`/`argument_mode`）。
+每个命令在根搜索中单独出现、可单独绑定快捷键（`--plugin hello.counter`），
+`query`/`invoke`/`submit` 带 `command` 字段；同一插件的命令共用一个进程、设置、
+存储与授权。
+
+校验规则：`id` 与命令 `id` 为小写字母、数字和 `-`，命令 id 在插件内唯一，别名在
+插件内不重复，插件 `id` 不能与内置命令重名；`entrypoint` 必须
 是插件目录内的相对路径且可执行；`protocol` 必须在宿主支持范围内；未知能力名
 视为错误。
 
