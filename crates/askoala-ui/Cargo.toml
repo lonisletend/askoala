@@ -11,10 +11,14 @@ askoala-core = { path = "../askoala-core" }
 anyhow.workspace = true
 futures.workspace = true
 gpui.workspace = true
+image = "0.25.1"
+resvg = { version = "0.45.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 serde.workspace = true
+smallvec = { version = "1.6", features = ["union"] }
 toml.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
+usvg = { version = "0.45.0", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -375,11 +375,15 @@ dependencies = [
  "askoala-core",
  "futures",
  "gpui",
+ "image",
+ "resvg",
  "serde",
+ "smallvec",
  "tempfile",
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "unicode-segmentation",
+ "usvg",
 ]
 
 [[package]]

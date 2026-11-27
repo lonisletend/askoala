@@ -1,4 +1,5 @@
 mod form;
+mod icons;
 mod shortcuts;
 mod text_input;
 pub mod theme;
@@ -24,7 +25,7 @@ use askoala_core::{
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    Hsla, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    Hsla, ImageSource, ObjectFit, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowHandle, WindowKind, WindowOptions, actions, div, hsla, img, prelude::*, px, size,
     uniform_list,
@@ -647,12 +648,13 @@ impl LauncherView {
         uniform_list(
             "results",
             count,
-            cx.processor(|view, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(|view, range: std::ops::Range<usize>, window, cx| {
                 let selected = view.session.selected();
+                let scale_factor = window.scale_factor();
                 range
                     .filter_map(|index| {
                         let item = view.session.items().get(index)?;
-                        Some(render_row(item, index, index == selected, cx))
+                        Some(render_row(item, index, index == selected, scale_factor, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -895,19 +897,29 @@ fn centered(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-fn render_icon(icon: Option<&Icon>) -> AnyElement {
+const ICON_SIZE: f32 = 26.0;
+
+fn render_icon(icon: Option<&Icon>, scale_factor: f32) -> AnyElement {
     let frame = div()
         .flex_none()
-        .size(px(24.0))
+        .size(px(ICON_SIZE))
         .rounded(px(6.0))
         .flex()
         .items_center()
         .justify_center()
         .overflow_hidden();
     match icon {
-        Some(Icon::File(path)) => frame
-            .child(img(path.clone()).size(px(22.0)))
-            .into_any_element(),
+        Some(Icon::File(path)) => {
+            let source = icons::load(path, ICON_SIZE, scale_factor)
+                .map_or_else(|| ImageSource::from(path.clone()), ImageSource::Render);
+            frame
+                .child(
+                    img(source)
+                        .size(px(ICON_SIZE))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        }
         Some(Icon::Glyph(glyph)) => frame
             .bg(glyph_tint(glyph))
             .text_color(gpui::white())
@@ -935,6 +947,7 @@ fn render_row(
     item: &ListItem,
     index: usize,
     selected: bool,
+    scale_factor: f32,
     cx: &mut Context<LauncherView>,
 ) -> AnyElement {
     // The outer element spans the list width so the highlight fills the row;
@@ -948,7 +961,7 @@ fn render_row(
         .rounded(px(theme::active().metrics.row_radius))
         .when(!selected, |row| row.hover(|row| row.bg(theme::hover())))
         .when(selected, |row| row.bg(theme::selection()))
-        .child(render_icon(item.icon.as_ref()))
+        .child(render_icon(item.icon.as_ref(), scale_factor))
         // Title and subtitle share a line, the subtitle dimmer.
         .child(
             div()

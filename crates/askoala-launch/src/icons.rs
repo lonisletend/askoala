@@ -194,17 +194,26 @@ fn size_score(dir_name: &str) -> u32 {
         "symbolic" => return 2000,
         _ => {}
     }
-    let size: Option<u32> = dir_name
-        .split(['x', '@'])
-        .next()
-        .and_then(|value| value.parse().ok());
-    match size {
+    match parse_effective_size(dir_name) {
         // Downscaling looks fine: any icon at least 48 px beats a smaller one.
         Some(size) if size >= TARGET_SIZE => 1 + (size - TARGET_SIZE).min(998),
         // Upscaled small icons look blurry; rank them after larger ones.
         Some(size) => 1000 + (TARGET_SIZE - size),
         None => u32::MAX,
     }
+}
+
+/// Parses directory names such as `48x48`, `64`, `24x24@2`, or `32@2x` into
+/// their effective pixel size (`base * scale`).
+fn parse_effective_size(dir_name: &str) -> Option<u32> {
+    let (base, scale_part) = dir_name
+        .split_once('@')
+        .map_or((dir_name, None), |(base, scale)| (base, Some(scale)));
+    let size: u32 = base.split('x').next()?.parse().ok()?;
+    let scale: u32 = scale_part
+        .and_then(|scale| scale.trim_end_matches('x').parse().ok())
+        .unwrap_or(1);
+    size.checked_mul(scale)
 }
 
 #[cfg(test)]
@@ -230,6 +239,8 @@ mod tests {
         .unwrap();
         touch(&base.join("Custom/16x16/apps/small.png"));
         touch(&base.join("Custom/256x256/apps/small.png"));
+        touch(&base.join("Custom/24x24@2/apps/hidpi.png"));
+        touch(&base.join("Custom/32x32/apps/hidpi.png"));
         touch(&base.join("Parent/scalable/apps/inherited.svg"));
         touch(&base.join("hicolor/48x48/apps/app.png"));
         touch(&base.join("hicolor/scalable/apps/app.svg"));
@@ -249,6 +260,10 @@ mod tests {
         assert_eq!(
             name("small").unwrap(),
             Path::new("icons/Custom/256x256/apps/small.png")
+        );
+        assert_eq!(
+            name("hidpi").unwrap(),
+            Path::new("icons/Custom/24x24@2/apps/hidpi.png")
         );
         assert_eq!(
             name("inherited").unwrap(),
