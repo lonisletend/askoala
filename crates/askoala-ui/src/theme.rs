@@ -63,9 +63,7 @@ pub struct Metrics {
     /// `None` uses the system UI font.
     pub font_family: Option<String>,
     pub caret_width: f32,
-    /// Panel opacity over a compositor blur.
-    pub blur_opacity: f32,
-    /// Panel opacity without blur.
+    /// Panel opacity (`0.3` to `1.0`).
     pub opacity: f32,
     /// Lightness of generated glyph icon tiles.
     pub glyph_lightness: f32,
@@ -139,7 +137,6 @@ impl Theme {
                 font_size: 16.0,
                 font_family: None,
                 caret_width: 1.5,
-                blur_opacity: 0.70,
                 opacity: 0.94,
                 glyph_lightness: 0.42,
             },
@@ -182,7 +179,6 @@ impl Theme {
                 font_size: 16.0,
                 font_family: None,
                 caret_width: 1.5,
-                blur_opacity: 0.78,
                 opacity: 0.96,
                 glyph_lightness: 0.62,
             },
@@ -214,19 +210,20 @@ impl Theme {
         colors.badge_text = ink;
         colors.field = ink.opacity(0.08);
         self.metrics.opacity = 1.0;
-        self.metrics.blur_opacity = 1.0;
         self
     }
 
-    /// Panel background for the current blur state.
+    /// Overrides the panel opacity (`0.3` to `1.0`).
     #[must_use]
-    pub fn panel(&self, blurred: bool) -> Hsla {
-        let opacity = if blurred {
-            self.metrics.blur_opacity
-        } else {
-            self.metrics.opacity
-        };
-        self.colors.background.opacity(opacity)
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.metrics.opacity = opacity.clamp(0.3, 1.0);
+        self
+    }
+
+    /// Panel background color with its configured opacity.
+    #[must_use]
+    pub fn panel(&self) -> Hsla {
+        self.colors.background.opacity(self.metrics.opacity)
     }
 }
 
@@ -250,7 +247,6 @@ struct MetricsFile {
     font_size: Option<f32>,
     font_family: Option<String>,
     caret_width: Option<f32>,
-    blur_opacity: Option<f32>,
     opacity: Option<f32>,
     glyph_lightness: Option<f32>,
 }
@@ -378,13 +374,7 @@ pub fn parse_theme(name: &str, text: &str) -> Result<Theme, String> {
         "caret_width",
         (1.0, 4.0),
     )?;
-    set(
-        metrics.blur_opacity,
-        &mut target.blur_opacity,
-        "blur_opacity",
-        (0.2, 1.0),
-    )?;
-    set(metrics.opacity, &mut target.opacity, "opacity", (0.5, 1.0))?;
+    set(metrics.opacity, &mut target.opacity, "opacity", (0.3, 1.0))?;
     set(
         metrics.glyph_lightness,
         &mut target.glyph_lightness,
@@ -518,13 +508,12 @@ pub fn template(base: &Theme) -> String {
     let _ = write!(
         text,
         "\n[metrics]\n# radius = {}\n# row_radius = {}\n# font_size = {}\n\
-         # font_family = \"Inter\"\n# caret_width = {}\n# blur_opacity = {}\n\
+         # font_family = \"Inter\"\n# caret_width = {}\n\
          # opacity = {}\n# glyph_lightness = {}\n",
         metrics.radius,
         metrics.row_radius,
         metrics.font_size,
         metrics.caret_width,
-        metrics.blur_opacity,
         metrics.opacity,
         metrics.glyph_lightness
     );

@@ -35,9 +35,6 @@ const PASTE_TIMEOUT_MS = 1000;
 const PASTE_SETTLE_MS = 60;
 
 const BLUR_EFFECT_NAME = 'askoala-background-blur';
-// Validated in P0 against GNOME 48 (docs/p0-spike-report.md section 6).
-const BLUR_RADIUS = 28;
-const BLUR_BRIGHTNESS = 0.82;
 
 const SUPERVISOR_ENV = 'ASKOALA_SUPERVISOR';
 const SUPERVISOR_NAME = 'gnome-shell';
@@ -99,7 +96,6 @@ const INTERFACE_XML = `
 export default class AskoalaExtension extends Extension {
     enable() {
         this._styledAppId = null;
-        this._blurEnabled = false;
         this._waylandClient = null;
         this._subprocess = null;
         this._subprocessCancellable = null;
@@ -261,13 +257,10 @@ export default class AskoalaExtension extends Extension {
         }
     }
 
-    ConfigureWindows(appId, blur) {
+    ConfigureWindows(appId, _blur) {
         this._styledAppId = appId;
-        this._blurEnabled = blur;
-        for (const actor of global.get_window_actors()) {
-            if (this._matches(actor.get_meta_window(), appId))
-                this._syncBlur(actor);
-        }
+        for (const actor of global.get_window_actors())
+            actor.remove_effect_by_name(BLUR_EFFECT_NAME);
         return true;
     }
 
@@ -450,17 +443,10 @@ export default class AskoalaExtension extends Extension {
     }
 
     _styleWindow(metaWindow) {
-        const actor = metaWindow.get_compositor_private();
-        if (actor)
-            this._syncBlur(actor);
-
         // Center once the size is known. 'shown' fires before the first frame
         // is painted, so the move is not visible.
         const id = metaWindow.connect('shown', () => {
             this._forgetWindow(metaWindow);
-            const shownActor = metaWindow.get_compositor_private();
-            if (shownActor)
-                this._syncBlur(shownActor);
             this._centerWindow(metaWindow);
         });
         this._trackWindow(metaWindow, [id]);
@@ -479,17 +465,6 @@ export default class AskoalaExtension extends Extension {
         for (const id of this._pendingWindows.get(metaWindow) ?? [])
             metaWindow.disconnect(id);
         this._pendingWindows.delete(metaWindow);
-    }
-
-    _syncBlur(actor) {
-        actor.remove_effect_by_name(BLUR_EFFECT_NAME);
-        if (!this._blurEnabled)
-            return;
-        actor.add_effect_with_name(BLUR_EFFECT_NAME, new Shell.BlurEffect({
-            brightness: BLUR_BRIGHTNESS,
-            mode: Shell.BlurMode.BACKGROUND,
-            radius: BLUR_RADIUS,
-        }));
     }
 
     _centerWindow(metaWindow) {

@@ -13,7 +13,8 @@ Protocol 2:
   GNOME lets a window be hidden from the Dock, Alt+Tab and the overview, and
   marks each new daemon window once at creation;
 - `window-style-v1`: `ConfigureWindows(app_id, blur)` centers new windows on
-  the current monitor and optionally adds `Shell.BlurEffect`.
+  the current monitor (`blur` is ignored; windows use translucent rounded
+  panels instead of compositor blur).
 
 The extension never shows, hides or minimizes the window: Mutter refuses to
 minimize skip-taskbar windows, and toggling list state per hide crashed

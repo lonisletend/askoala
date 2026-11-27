@@ -12,8 +12,7 @@ pub use askoala_protocol::view;
 
 pub use command::{CommandRequest, WindowAction};
 pub use config::{
-    AppConfig, AppearanceConfig, AppearanceMode, ClipboardConfig, ConfigError, PluginsConfig,
-    WindowConfig,
+    AppConfig, AppearanceConfig, ClipboardConfig, ConfigError, PluginsConfig, WindowConfig,
 };
 pub use database::{Database, SCHEMA_VERSION};
 pub use paths::AppPaths;

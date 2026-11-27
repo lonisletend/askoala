@@ -77,8 +77,6 @@ pub enum LauncherEvent {
 pub struct LauncherOptions {
     /// Diagnostic label shown in the footer.
     pub backend: SharedString,
-    /// The compositor blurs behind the window.
-    pub blurred: bool,
     pub hide_on_focus_loss: bool,
     pub providers: Arc<ProviderSet>,
 }
@@ -111,8 +109,6 @@ pub struct LauncherView {
     list_scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     backend: SharedString,
-    /// The compositor blurs behind the window.
-    blurred: bool,
     was_active: bool,
     /// Provider actions still running on background threads.
     running_actions: usize,
@@ -214,7 +210,6 @@ impl LauncherView {
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             backend: options.backend.clone(),
-            blurred: options.blurred,
             was_active: false,
             running_actions: 0,
             query_started: Cell::new(None),
@@ -1065,17 +1060,10 @@ impl Render for LauncherView {
                     .flex_col()
                     .size_full()
                     .overflow_hidden()
-                    // GNOME 48's blur covers the whole window rectangle and
-                    // cannot be rounded, so rounded corners would show square
-                    // blurred patches; blurred windows stay square.
-                    .rounded(px(if self.blurred {
-                        0.0
-                    } else {
-                        theme.metrics.radius
-                    }))
+                    .rounded(px(theme.metrics.radius))
                     .border_1()
                     .border_color(theme::border())
-                    .bg(theme.panel(self.blurred))
+                    .bg(theme.panel())
                     .child(self.render_header(cx))
                     .child(self.render_progress())
                     .child(div().flex_1().min_h_0().child(body))

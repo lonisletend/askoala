@@ -17,8 +17,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use askoala_clip_stack::{ClipStack, Paster};
 use askoala_core::{
-    AppConfig, AppPaths, AppearanceMode, CommandRequest, Database, WindowStep, plan_window,
-    provider::ProviderSet,
+    AppConfig, AppPaths, CommandRequest, Database, WindowStep, plan_window, provider::ProviderSet,
 };
 use askoala_launch::AppActivator;
 use askoala_platform_linux::{
@@ -84,7 +83,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
 struct DaemonOptions {
     hide_on_focus_loss: bool,
     restore_query: Duration,
-    appearance: AppearanceMode,
     /// Started by the GNOME extension, which keeps the window out of the
     /// window list. Only such a daemon may replace another one.
     supervised: bool,
@@ -108,16 +106,20 @@ fn run_daemon() -> Result<ExitCode> {
     let options = DaemonOptions {
         hide_on_focus_loss: config.window.hide_on_focus_loss,
         restore_query: Duration::from_secs(config.window.restore_query_seconds),
-        appearance: config.appearance.mode,
         supervised: std::env::var(SUPERVISOR_ENV).is_ok_and(|value| value == GNOME_SUPERVISOR),
         config_invalid: config_error.is_some(),
     };
 
     let (broker, mut events) = CommandBroker::new();
     let redraw = broker.clone();
-    let theme_state = themes::ThemeState::new(&paths, &config.appearance.theme, move || {
-        redraw.notify(DaemonEvent::ThemeChanged);
-    });
+    let theme_state = themes::ThemeState::new(
+        &paths,
+        &config.appearance.theme,
+        config.appearance.opacity,
+        move || {
+            redraw.notify(DaemonEvent::ThemeChanged);
+        },
+    );
     let changed = broker.clone();
     let catalog = Arc::new(Catalog::new(
         &paths,
@@ -140,7 +142,6 @@ fn run_daemon() -> Result<ExitCode> {
                     }),
                 ))
             },
-            appearance: config.appearance.mode,
         },
         Arc::new(move || changed.notify(DaemonEvent::PluginsChanged)),
     ));
@@ -174,7 +175,7 @@ fn run_daemon() -> Result<ExitCode> {
                     DaemonEvent::ExtensionAppeared => Daemon::attach_extension(&daemon, cx),
                     DaemonEvent::PluginsChanged => daemon.borrow_mut().reload_plugins(),
                     DaemonEvent::ThemeChanged => cx.refresh_windows(),
-                    DaemonEvent::ConfigChanged => Daemon::reload_config(&daemon, cx),
+                    DaemonEvent::ConfigChanged => Daemon::reload_config(&daemon),
                     DaemonEvent::Restart => {
                         info!("restarting on request");
                         cx.quit();
@@ -201,8 +202,6 @@ struct Daemon {
     /// Input of the last dismissed window and when it was dismissed; restored
     /// if the next show comes within `restore_query`.
     saved_query: Option<(SharedString, Instant)>,
-    /// The GNOME extension blurs behind new windows.
-    blurred: bool,
     /// Requests are deferred while the supervised daemon takes over.
     handing_off: bool,
     /// Built-in commands and enabled plugins; rebuilt when plugins change.
@@ -244,7 +243,6 @@ impl Daemon {
             options,
             window: None,
             saved_query: None,
-            blurred: false,
             handing_off: false,
             providers: catalog.provider_set(),
             catalog,
@@ -314,29 +312,24 @@ impl Daemon {
 
     /// Applies `config.toml` again; settings marked "after restart" (plugin
     /// limits and sandbox) stay as they were until the next start.
-    fn reload_config(daemon: &SharedDaemon, cx: &mut App) {
+    fn reload_config(daemon: &SharedDaemon) {
         let (config, error) = AppConfig::load_or_default(&daemon.borrow().paths);
         if let Some(error) = &error {
             warn!(%error, "invalid configuration; using defaults until it is fixed");
         }
-        let appearance_changed = {
+        {
             let mut state = daemon.borrow_mut();
             state.config_modified = config_modified(&state.paths);
             let options = &mut state.options;
             options.hide_on_focus_loss = config.window.hide_on_focus_loss;
             options.restore_query = Duration::from_secs(config.window.restore_query_seconds);
             options.config_invalid = error.is_some();
-            let changed = options.appearance != config.appearance.mode;
-            options.appearance = config.appearance.mode;
             state.themes.set_configured(&config.appearance.theme);
+            state.themes.set_opacity(config.appearance.opacity);
             state
                 .catalog
                 .clip_stack()
                 .set_config(plugins::clip_config(&config.clipboard));
-            changed
-        };
-        if appearance_changed {
-            Self::attach_extension(daemon, cx);
         }
         info!("configuration reloaded");
     }
@@ -348,7 +341,7 @@ impl Daemon {
             config_modified(&state.paths) != state.config_modified
         };
         if stale {
-            Self::reload_config(daemon, cx);
+            Self::reload_config(daemon);
         }
         let (window_options, query) = {
             let daemon = daemon.borrow();
@@ -367,7 +360,6 @@ impl Daemon {
             (
                 LauncherOptions {
                     backend: backend.into(),
-                    blurred: daemon.blurred,
                     hide_on_focus_loss: daemon.options.hide_on_focus_loss,
                     providers: Arc::clone(&daemon.providers),
                 },
@@ -458,13 +450,11 @@ impl Daemon {
             Ok(extension) => extension,
             Err(error) => {
                 info!(%error, "GNOME extension unavailable; running without it");
-                daemon.borrow_mut().blurred = false;
                 daemon.borrow().catalog.clip_stack().set_watching(false);
                 return;
             }
         };
-        let appearance = daemon.borrow().options.appearance;
-        daemon.borrow_mut().blurred = configure_windows(&extension, appearance);
+        configure_windows(&extension);
         daemon.borrow().watch_clipboard(&extension);
 
         let supervised = daemon.borrow().options.supervised;
@@ -572,20 +562,13 @@ impl Paster for ShellPaster {
     }
 }
 
-/// Tells the extension how to style new windows; returns whether blur is on.
-fn configure_windows(extension: &GnomeExtension, mode: AppearanceMode) -> bool {
+/// Tells the extension which `app_id` windows to center on the current monitor.
+fn configure_windows(extension: &GnomeExtension) {
     if !extension.has_capability(WINDOW_STYLE_CAPABILITY) {
-        if mode == AppearanceMode::Blur {
-            warn!("appearance.mode is blur but the GNOME extension lacks window-style-v1");
-        }
-        return false;
+        return;
     }
-    match extension.configure_windows(APP_ID, mode.wants_blur()) {
-        Ok(applied) => applied && mode.wants_blur(),
-        Err(error) => {
-            warn!(error = ?error, "failed to configure launcher windows");
-            false
-        }
+    if let Err(error) = extension.configure_windows(APP_ID, false) {
+        warn!(error = ?error, "failed to configure launcher windows");
     }
 }
 

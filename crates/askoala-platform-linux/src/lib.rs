@@ -31,7 +31,7 @@ pub const GNOME_PROTOCOL_VERSION: u32 = 2;
 /// `EnsureLauncher` and `GetLauncherState`: the extension spawns the daemon
 /// and hides each of its windows from the window list once, at creation.
 pub const LAUNCHER_SUPERVISOR_CAPABILITY: &str = "launcher-supervisor-v1";
-/// `ConfigureWindows`: center new windows and optionally blur behind them.
+/// `ConfigureWindows`: center new windows on the current monitor.
 pub const WINDOW_STYLE_CAPABILITY: &str = "window-style-v1";
 /// `LaunchApp`: activate or launch applications the way the Dash does.
 pub const APP_LAUNCH_CAPABILITY: &str = "app-launch-v1";
@@ -167,8 +167,8 @@ impl GnomeExtension {
         })
     }
 
-    /// Sets how the extension styles every window with `app_id`, now and in
-    /// the future: centered on the current monitor, blurred when `blur`.
+    /// Sets which `app_id` windows the extension centers on the current
+    /// monitor. The `blur` argument is kept for D-Bus protocol compatibility.
     ///
     /// # Errors
     ///

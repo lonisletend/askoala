@@ -74,47 +74,27 @@ impl Default for ClipboardConfig {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
-    pub mode: AppearanceMode,
+    /// Panel opacity in percent (`30..=100`); `100` is solid.
+    pub opacity: u8,
     /// `system` (follow GNOME's dark style), `light`, `dark` or the name
     /// of a file in `$XDG_CONFIG_HOME/askoala/themes/`.
     pub theme: String,
 }
 
+impl AppearanceConfig {
+    /// Panel opacity as a `0.30..=1.0` alpha factor.
+    #[must_use]
+    pub fn opacity_fraction(&self) -> f32 {
+        f32::from(self.opacity.clamp(30, 100)) / 100.0
+    }
+}
+
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            mode: AppearanceMode::default(),
+            opacity: 95,
             theme: "system".to_owned(),
         }
-    }
-}
-
-/// Window background treatment, see `docs/design.md` section 5.2.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AppearanceMode {
-    /// Real background blur when the GNOME extension supports it.
-    #[default]
-    Auto,
-    /// Require real blur and report a diagnostic when it is unavailable.
-    Blur,
-    /// GPUI alpha composition only.
-    Translucent,
-}
-
-impl AppearanceMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Blur => "blur",
-            Self::Translucent => "translucent",
-        }
-    }
-
-    #[must_use]
-    pub const fn wants_blur(self) -> bool {
-        !matches!(self, Self::Translucent)
     }
 }
 
@@ -426,11 +406,12 @@ mod tests {
     }
 
     #[test]
-    fn appearance_defaults_to_auto_for_existing_files() {
+    fn appearance_defaults_to_95_percent_and_ignores_retired_mode() {
         let config: AppConfig = toml::from_str("[window]\nhide_on_focus_loss = false\n").unwrap();
-        assert_eq!(config.appearance.mode, AppearanceMode::Auto);
-        let config: AppConfig = toml::from_str("[appearance]\nmode = \"translucent\"\n").unwrap();
-        assert!(!config.appearance.mode.wants_blur());
-        assert!(toml::from_str::<AppConfig>("[appearance]\nmode = \"frosted\"\n").is_err());
+        assert_eq!(config.appearance.opacity, 95);
+        let config: AppConfig =
+            toml::from_str("[appearance]\nmode = \"blur\"\nopacity = 80\n").unwrap();
+        assert_eq!(config.appearance.opacity, 80);
+        assert!((config.appearance.opacity_fraction() - 0.80).abs() < f32::EPSILON);
     }
 }

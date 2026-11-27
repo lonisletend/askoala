@@ -9,13 +9,11 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use askoala_clip_stack::{ClipConfig, ClipStack, Limits, Paster};
 use askoala_core::{
-    AppConfig, AppPaths, AppearanceMode, ClipboardConfig, PluginsConfig,
+    AppConfig, AppPaths, ClipboardConfig, PluginsConfig,
     provider::{CommandInfo, Provider, ProviderSet},
 };
 use askoala_launch::{AppActivator, LaunchConfig, LaunchProvider};
-use askoala_platform_linux::{
-    CLIPBOARD_CAPABILITY, GnomeExtension, PASTE_CAPABILITY, WINDOW_STYLE_CAPABILITY,
-};
+use askoala_platform_linux::{CLIPBOARD_CAPABILITY, GnomeExtension, PASTE_CAPABILITY};
 use askoala_plugin_manager::PluginManager;
 use askoala_plugin_runtime::{
     PluginHost, RuntimeConfig, SandboxConfig, SecretStore,
@@ -69,14 +67,11 @@ impl Catalog {
         let mut builtin_infos = vec![askoala_launch::command_info()];
         builtin_infos.extend(others.iter().map(|provider| provider.info()));
         let watched = Arc::clone(&clip_stack);
-        let appearance = platform.appearance;
         let sandbox = sandbox_config(plugins);
         let secrets = host.secrets().describe();
         let manager: Arc<dyn Provider> = Arc::new(
             PluginManager::new(Arc::clone(&host), builtin_infos, on_change).with_integrations(
-                Arc::new(move || {
-                    integration_status(appearance, &sandbox, &secrets, watched.is_watching())
-                }),
+                Arc::new(move || integration_status(&sandbox, &secrets, watched.is_watching())),
             ),
         );
         let mut builtins = vec![manager];
@@ -153,12 +148,10 @@ pub(crate) struct Platform {
     pub opener: Arc<dyn UriOpener>,
     pub themes: Arc<crate::themes::ThemeState>,
     pub settings: Arc<dyn Provider>,
-    pub appearance: AppearanceMode,
 }
 
 /// Rows for the plugin manager's "Desktop Integration" entry.
 fn integration_status(
-    appearance: AppearanceMode,
     sandbox: &SandboxConfig,
     secrets: &str,
     watching: bool,
@@ -203,14 +196,6 @@ fn integration_status(
             &askoala_plugin_runtime::sandbox::state(sandbox).describe(),
         ),
         row("Plugin secrets", secrets),
-        row(
-            "Blur",
-            &match (appearance.wants_blur(), has(WINDOW_STYLE_CAPABILITY)) {
-                (false, _) => format!("off (appearance.mode = {})", appearance.as_str()),
-                (true, true) => format!("on (appearance.mode = {})", appearance.as_str()),
-                (true, false) => "unavailable (no window-style-v1)".to_owned(),
-            },
-        ),
     ]
 }
 

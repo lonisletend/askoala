@@ -118,15 +118,16 @@ pub static SETTINGS: &[Setting] = &[
         Kind::Command("themes"),
     ),
     setting(
-        "appearance.mode",
+        "appearance.opacity",
         Section::Appearance,
-        "Background",
-        "Blur needs the Askoala GNOME extension; Automatic falls back to translucent without it.",
-        Kind::Choice(&[
-            ("auto", "Automatic"),
-            ("blur", "Blur"),
-            ("translucent", "Translucent"),
-        ]),
+        "Background Opacity",
+        "Panel opacity as a percentage (100% is solid). Lower values let windows behind Askoala show through.",
+        Kind::Integer {
+            min: 30,
+            max: 100,
+            scale: 1,
+            unit: "%",
+        },
     ),
     setting(
         "clipboard.record",
@@ -381,12 +382,11 @@ mod tests {
         let parsed = apps.parse("a.b, c.d ,,").unwrap();
         assert_eq!(apps.display(Some(&parsed)), "a.b, c.d");
 
-        let mode = find("appearance.mode").unwrap();
-        assert_eq!(
-            mode.display(Some(&Value::String("auto".to_owned()))),
-            "Automatic"
-        );
-        assert!(mode.parse("frosted").is_err());
+        let opacity = find("appearance.opacity").unwrap();
+        assert_eq!(opacity.display(Some(&Value::Integer(85))), "85 %");
+        assert_eq!(opacity.parse("85"), Ok(Value::Integer(85)));
+        assert!(opacity.parse("20").is_err());
+        assert!(opacity.parse("101").is_err());
 
         let theme = find("appearance.theme").unwrap();
         assert_eq!(

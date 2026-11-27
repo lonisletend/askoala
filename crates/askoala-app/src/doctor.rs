@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use askoala_core::{AppConfig, AppPaths, Database, SCHEMA_VERSION};
 use askoala_platform_linux::{
     CLIPBOARD_CAPABILITY, GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY,
-    PASTE_CAPABILITY, SUPERVISOR_ENV, WINDOW_STYLE_CAPABILITY,
+    PASTE_CAPABILITY, SUPERVISOR_ENV,
 };
 use askoala_ui::APP_ID;
 use zbus::{blocking::Connection, blocking::fdo::DBusProxy, names::BusName};
@@ -135,19 +135,8 @@ pub(crate) fn run() -> Result<()> {
             .as_ref()
             .is_some_and(|extension| extension.has_capability(capability))
     };
-    println!("appearance.mode={}", config.appearance.mode.as_str());
+    println!("appearance.opacity={}%", config.appearance.opacity);
     print_theme(&config, &paths);
-    println!(
-        "appearance.blur={}",
-        match (
-            config.appearance.mode.wants_blur(),
-            has(WINDOW_STYLE_CAPABILITY)
-        ) {
-            (false, _) => "disabled",
-            (true, true) => "active",
-            (true, false) => "unavailable",
-        }
-    );
     println!("daemon.pid={owner_pid}");
     println!("daemon.supervisor={supervisor}");
     print_clipboard(&config, &paths, &has, &supervisor);
