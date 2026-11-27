@@ -17,6 +17,7 @@ const PROTOCOL_VERSION = 2;
 const CAPABILITIES = [
     'launcher-supervisor-v1',
     'window-style-v1',
+    'window-position-v1',
     'app-launch-v1',
     'clipboard-v1',
     'paste-v1',
@@ -35,6 +36,7 @@ const PASTE_TIMEOUT_MS = 1000;
 const PASTE_SETTLE_MS = 60;
 
 const BLUR_EFFECT_NAME = 'askoala-background-blur';
+const DEFAULT_VERTICAL_POSITION = 0.30;
 
 const SUPERVISOR_ENV = 'ASKOALA_SUPERVISOR';
 const SUPERVISOR_NAME = 'gnome-shell';
@@ -71,6 +73,10 @@ const INTERFACE_XML = `
       <arg name="blur" type="b" direction="in"/>
       <arg name="success" type="b" direction="out"/>
     </method>
+    <method name="SetWindowPosition">
+      <arg name="percent" type="u" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
     <method name="WatchClipboard">
       <arg name="success" type="b" direction="out"/>
     </method>
@@ -96,6 +102,7 @@ const INTERFACE_XML = `
 export default class AskoalaExtension extends Extension {
     enable() {
         this._styledAppId = null;
+        this._verticalPosition = DEFAULT_VERTICAL_POSITION;
         this._waylandClient = null;
         this._subprocess = null;
         this._subprocessCancellable = null;
@@ -261,6 +268,17 @@ export default class AskoalaExtension extends Extension {
         this._styledAppId = appId;
         for (const actor of global.get_window_actors())
             actor.remove_effect_by_name(BLUR_EFFECT_NAME);
+        return true;
+    }
+
+    SetWindowPosition(percent) {
+        const clamped = Math.max(0, Math.min(100, percent));
+        this._verticalPosition = clamped / 100;
+        if (this._styledAppId) {
+            const metaWindow = this._findWindow(this._styledAppId);
+            if (metaWindow)
+                this._centerWindow(metaWindow);
+        }
         return true;
     }
 
@@ -471,7 +489,7 @@ export default class AskoalaExtension extends Extension {
         const monitor = Main.layoutManager.currentMonitor;
         const rect = metaWindow.get_frame_rect();
         const x = Math.round(monitor.x + (monitor.width - rect.width) / 2);
-        const y = Math.round(monitor.y + (monitor.height - rect.height) * 0.24);
+        const y = Math.round(monitor.y + (monitor.height - rect.height) * this._verticalPosition);
         metaWindow.move_frame(true, x, y);
     }
 

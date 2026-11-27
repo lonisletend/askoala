@@ -13,8 +13,10 @@ Protocol 2:
   GNOME lets a window be hidden from the Dock, Alt+Tab and the overview, and
   marks each new daemon window once at creation;
 - `window-style-v1`: `ConfigureWindows(app_id, blur)` centers new windows on
-  the current monitor (`blur` is ignored; windows use translucent rounded
-  panels instead of compositor blur).
+  the current monitor (`blur` is ignored; windows use solid rounded panels
+  with drop shadows);
+- `window-position-v1`: `SetWindowPosition(percent)` sets the vertical
+  placement percentage (`0` top, `30` default, `50` center).
 
 The extension never shows, hides or minimizes the window: Mutter refuses to
 minimize skip-taskbar windows, and toggling list state per hide crashed

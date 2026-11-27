@@ -95,6 +95,9 @@ pub struct WindowConfig {
     /// opens within this many seconds; 0 always starts empty. Running an
     /// action always clears the input.
     pub restore_query_seconds: u64,
+    /// Vertical placement on the current monitor in percent (`0` top, `50`
+    /// center, `100` bottom). Applied by the GNOME extension.
+    pub vertical_position: u8,
 }
 
 impl Default for WindowConfig {
@@ -102,6 +105,7 @@ impl Default for WindowConfig {
         Self {
             hide_on_focus_loss: true,
             restore_query_seconds: 90,
+            vertical_position: 30,
         }
     }
 }

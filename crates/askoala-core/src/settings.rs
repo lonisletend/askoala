@@ -111,6 +111,18 @@ pub static SETTINGS: &[Setting] = &[
         },
     ),
     setting(
+        "window.vertical_position",
+        Section::General,
+        "Vertical Position",
+        "Vertical position on screen as a percentage (0% top, 50% center). Needs the Askoala GNOME extension.",
+        Kind::Integer {
+            min: 0,
+            max: 100,
+            scale: 1,
+            unit: "%",
+        },
+    ),
+    setting(
         "appearance.theme",
         Section::Appearance,
         "Theme",

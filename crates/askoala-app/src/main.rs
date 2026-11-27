@@ -23,7 +23,7 @@ use askoala_launch::AppActivator;
 use askoala_platform_linux::{
     APP_LAUNCH_CAPABILITY, CLIPBOARD_CAPABILITY, ClipboardWatch, GNOME_SUPERVISOR, GnomeExtension,
     LAUNCHER_SUPERVISOR_CAPABILITY, PASTE_CAPABILITY, SUPERVISOR_ENV, URI_OPEN_CAPABILITY,
-    WINDOW_STYLE_CAPABILITY, watch_extension,
+    WINDOW_POSITION_CAPABILITY, WINDOW_STYLE_CAPABILITY, watch_extension,
 };
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
@@ -83,6 +83,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
 struct DaemonOptions {
     hide_on_focus_loss: bool,
     restore_query: Duration,
+    vertical_position: u8,
     /// Started by the GNOME extension, which keeps the window out of the
     /// window list. Only such a daemon may replace another one.
     supervised: bool,
@@ -106,6 +107,7 @@ fn run_daemon() -> Result<ExitCode> {
     let options = DaemonOptions {
         hide_on_focus_loss: config.window.hide_on_focus_loss,
         restore_query: Duration::from_secs(config.window.restore_query_seconds),
+        vertical_position: config.window.vertical_position,
         supervised: std::env::var(SUPERVISOR_ENV).is_ok_and(|value| value == GNOME_SUPERVISOR),
         config_invalid: config_error.is_some(),
     };
@@ -312,18 +314,25 @@ impl Daemon {
         if let Some(error) = &error {
             warn!(%error, "invalid configuration; using defaults until it is fixed");
         }
-        {
+        let position_changed = {
             let mut state = daemon.borrow_mut();
             state.config_modified = config_modified(&state.paths);
             let options = &mut state.options;
             options.hide_on_focus_loss = config.window.hide_on_focus_loss;
             options.restore_query = Duration::from_secs(config.window.restore_query_seconds);
+            let changed = options.vertical_position != config.window.vertical_position;
+            options.vertical_position = config.window.vertical_position;
             options.config_invalid = error.is_some();
             state.themes.set_configured(&config.appearance.theme);
             state
                 .catalog
                 .clip_stack()
                 .set_config(plugins::clip_config(&config.clipboard));
+            changed
+        };
+        if position_changed && let Ok(extension) = GnomeExtension::connect() {
+            let position = daemon.borrow().options.vertical_position;
+            sync_window_position(&extension, position);
         }
         info!("configuration reloaded");
     }
@@ -448,7 +457,8 @@ impl Daemon {
                 return;
             }
         };
-        configure_windows(&extension);
+        let position = daemon.borrow().options.vertical_position;
+        configure_windows(&extension, position);
         daemon.borrow().watch_clipboard(&extension);
 
         let supervised = daemon.borrow().options.supervised;
@@ -557,12 +567,23 @@ impl Paster for ShellPaster {
 }
 
 /// Tells the extension which `app_id` windows to center on the current monitor.
-fn configure_windows(extension: &GnomeExtension) {
+fn configure_windows(extension: &GnomeExtension, vertical_position: u8) {
     if !extension.has_capability(WINDOW_STYLE_CAPABILITY) {
         return;
     }
     if let Err(error) = extension.configure_windows(APP_ID, false) {
         warn!(error = ?error, "failed to configure launcher windows");
+    }
+    sync_window_position(extension, vertical_position);
+}
+
+fn sync_window_position(extension: &GnomeExtension, vertical_position: u8) {
+    if !extension.has_capability(WINDOW_POSITION_CAPABILITY) {
+        return;
+    }
+    let percent = u32::from(vertical_position.clamp(0, 100));
+    if let Err(error) = extension.set_window_position(percent) {
+        warn!(error = ?error, "failed to set launcher window position");
     }
 }
 

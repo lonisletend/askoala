@@ -33,6 +33,8 @@ pub const GNOME_PROTOCOL_VERSION: u32 = 2;
 pub const LAUNCHER_SUPERVISOR_CAPABILITY: &str = "launcher-supervisor-v1";
 /// `ConfigureWindows`: center new windows on the current monitor.
 pub const WINDOW_STYLE_CAPABILITY: &str = "window-style-v1";
+/// `SetWindowPosition`: set the vertical placement percentage for styled windows.
+pub const WINDOW_POSITION_CAPABILITY: &str = "window-position-v1";
 /// `LaunchApp`: activate or launch applications the way the Dash does.
 pub const APP_LAUNCH_CAPABILITY: &str = "app-launch-v1";
 /// `WatchClipboard` and the `ClipboardChanged` signal, sent only to the
@@ -175,6 +177,16 @@ impl GnomeExtension {
     /// Returns an error when the extension call fails.
     pub fn configure_windows(&self, app_id: &str, blur: bool) -> Result<bool, PlatformError> {
         self.call("ConfigureWindows", &(app_id, blur))
+    }
+
+    /// Sets the vertical placement percentage (`0` top, `50` center, `100`
+    /// bottom) for styled windows, moving any open window immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn set_window_position(&self, percent: u32) -> Result<bool, PlatformError> {
+        self.call("SetWindowPosition", &(percent,))
     }
 
     /// Focuses a running application or launches it; with `new_window`, asks
