@@ -41,9 +41,9 @@ pub const APP_ID: &str = "com.lonestack.askoala";
 const WINDOW_WIDTH: f32 = 720.0;
 const WINDOW_HEIGHT: f32 = 460.0;
 /// Transparent padding around the panel so its drop shadow is never clipped.
-const SHADOW_MARGIN_X: f32 = 12.0;
-const SHADOW_MARGIN_TOP: f32 = 8.0;
-const SHADOW_MARGIN_BOTTOM: f32 = 16.0;
+const SHADOW_MARGIN_X: f32 = 6.0;
+const SHADOW_MARGIN_TOP: f32 = 4.0;
+const SHADOW_MARGIN_BOTTOM: f32 = 8.0;
 const HEADER_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 36.0;
 const ROW_HEIGHT: f32 = 44.0;
@@ -1131,14 +1131,14 @@ fn panel_shadows(theme: &theme::Theme) -> Vec<BoxShadow> {
         vec![
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.42),
-                offset: point(px(0.0), px(4.0)),
-                blur_radius: px(10.0),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(5.0),
                 spread_radius: px(-1.0),
             },
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.24),
                 offset: point(px(0.0), px(1.0)),
-                blur_radius: px(3.0),
+                blur_radius: px(2.0),
                 spread_radius: px(0.0),
             },
         ]
@@ -1146,14 +1146,14 @@ fn panel_shadows(theme: &theme::Theme) -> Vec<BoxShadow> {
         vec![
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.14),
-                offset: point(px(0.0), px(4.0)),
-                blur_radius: px(10.0),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(5.0),
                 spread_radius: px(-1.0),
             },
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.08),
                 offset: point(px(0.0), px(1.0)),
-                blur_radius: px(3.0),
+                blur_radius: px(2.0),
                 spread_radius: px(0.0),
             },
         ]
