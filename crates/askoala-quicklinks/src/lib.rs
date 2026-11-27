@@ -2,6 +2,7 @@
 //! browser. Links appear in the root search through [`RootSource`]; the
 //! command (`ql`) lists them and creates, edits and deletes them with forms.
 
+pub mod favicon;
 pub mod link;
 
 use std::{
@@ -63,8 +64,9 @@ struct State {
 pub struct QuickLinks {
     path: PathBuf,
     opener: Arc<dyn UriOpener>,
+    favicons: Option<favicon::FaviconCache>,
     state: Mutex<State>,
-    version: AtomicU64,
+    version: Arc<AtomicU64>,
     /// Result of the last change, shown once at the top of the list.
     notice: Mutex<Option<String>>,
 }
@@ -75,16 +77,47 @@ impl QuickLinks {
         let quicklinks = Self {
             path,
             opener,
+            favicons: None,
             state: Mutex::new(State {
                 links: Vec::new(),
                 modified: None,
                 error: None,
             }),
-            version: AtomicU64::new(0),
+            version: Arc::new(AtomicU64::new(0)),
             notice: Mutex::default(),
         };
         quicklinks.reload(true);
         quicklinks
+    }
+
+    /// Enables caching and background fetching of website favicons in `dir`.
+    #[must_use]
+    pub fn with_favicon_dir(mut self, dir: PathBuf) -> Self {
+        self.favicons = Some(favicon::FaviconCache::new(dir));
+        for link in self.links() {
+            self.fetch_favicon(&link.url, false);
+        }
+        self
+    }
+
+    fn fetch_favicon(&self, url: &str, force: bool) {
+        let Some(favicons) = &self.favicons else {
+            return;
+        };
+        let version = Arc::clone(&self.version);
+        favicons.fetch_async(
+            url,
+            force,
+            Arc::new(move || {
+                version.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+    }
+
+    fn icon_path(&self, link: &Link) -> Option<PathBuf> {
+        self.favicons
+            .as_ref()
+            .and_then(|favicons| favicons.lookup(&link.url))
     }
 
     #[must_use]
@@ -230,6 +263,7 @@ impl QuickLinks {
             Action::provider("open", "Open Link"),
             Action::copy(link.resolve(argument.unwrap_or_default())),
             Action::form("edit", "Edit Quicklink", Self::form(Some(link))),
+            Action::provider("refresh-icon", "Refresh Icon"),
             Action::form("delete", "Delete Quicklink", Self::delete_form(link)),
         ]
     }
@@ -244,12 +278,15 @@ impl QuickLinks {
         }
     }
 
-    fn list_item(link: &Link) -> ListItem {
+    fn list_item(&self, link: &Link) -> ListItem {
+        let icon = self
+            .icon_path(link)
+            .map_or_else(|| Icon::Glyph(GLYPH.to_owned()), Icon::File);
         ListItem {
             id: item_key(&link.id, None),
             title: link.name.clone(),
             subtitle: Some(Self::subtitle(link)),
-            icon: Some(Icon::Glyph(GLYPH.to_owned())),
+            icon: Some(icon),
             accessories: (!link.keyword.is_empty())
                 .then(|| link.keyword.clone())
                 .into_iter()
@@ -386,7 +423,7 @@ impl Provider for QuickLinks {
                         || link.keyword.contains(&filter)
                         || link.url.to_lowercase().contains(&filter)
                 })
-                .map(Self::list_item),
+                .map(|link| self.list_item(link)),
         );
         cx.send(
             Some(View::List(ListView {
@@ -401,6 +438,15 @@ impl Provider for QuickLinks {
     fn invoke(&self, item_id: &str, action_id: &str) -> ActionOutcome {
         match (parse_key(item_id), action_id) {
             (Some((id, argument)), "open") => self.open(id, argument),
+            (Some((id, _)), "refresh-icon") => {
+                if let Some(link) = self.find(id) {
+                    self.fetch_favicon(&link.url, true);
+                    self.set_notice(format!("Refreshing icon for “{}”", link.name));
+                    ActionOutcome::Refresh
+                } else {
+                    ActionOutcome::KeepOpen
+                }
+            }
             _ => ActionOutcome::KeepOpen,
         }
     }
@@ -425,6 +471,7 @@ impl Provider for QuickLinks {
             return FormOutcome::error("", "Unknown form");
         }
         let name = link.name.clone();
+        let url = link.url.clone();
         let result = self.change(|links| {
             link.id = editing.clone().unwrap_or_else(|| link::new_id(links));
             // An edited link keeps its place; a vanished one is re-added.
@@ -436,6 +483,7 @@ impl Provider for QuickLinks {
         });
         match result {
             Ok(()) => {
+                self.fetch_favicon(&url, editing.is_some());
                 self.set_notice(if editing.is_some() {
                     format!("Saved “{name}”")
                 } else {
@@ -465,6 +513,7 @@ impl RootSource for QuickLinks {
                 key: item_key(&link.id, None),
                 name: link.name.clone(),
                 subtitle: Some(Self::subtitle(link)),
+                icon: self.icon_path(link),
                 glyph: Some(GLYPH.to_owned()),
                 terms: [
                     link.keyword.clone(),
@@ -496,6 +545,7 @@ impl RootSource for QuickLinks {
                 key: item_key(&link.id, Some(argument)),
                 name: format!("{}: {argument}", link.name),
                 subtitle: Some(link.resolve(argument)),
+                icon: self.icon_path(link),
                 glyph: Some(GLYPH.to_owned()),
                 terms: Vec::new(),
                 accessory: "Quicklink".to_owned(),

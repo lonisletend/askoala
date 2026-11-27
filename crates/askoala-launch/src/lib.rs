@@ -360,7 +360,7 @@ fn source_entry(entry: &RootEntry, position: usize) -> Entry {
         key: entry.key.clone(),
         name: entry.name.clone(),
         subtitle: entry.subtitle.clone(),
-        icon: None,
+        icon: entry.icon.clone(),
         glyph: entry.glyph.clone(),
         terms: entry.terms.clone(),
         target: Target::Source(position),
@@ -372,7 +372,11 @@ fn root_item(entry: &RootEntry) -> ListItem {
         id: entry.key.clone(),
         title: entry.name.clone(),
         subtitle: entry.subtitle.clone(),
-        icon: entry.glyph.clone().map(Icon::Glyph),
+        icon: entry
+            .icon
+            .clone()
+            .map(Icon::File)
+            .or_else(|| entry.glyph.clone().map(Icon::Glyph)),
         accessories: vec![entry.accessory.clone()],
         actions: entry.actions.clone(),
         ..ListItem::default()

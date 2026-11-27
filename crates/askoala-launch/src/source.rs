@@ -3,6 +3,8 @@
 //! A source owns its items: launch indexes and ranks them next to apps and
 //! commands, and hands their actions and forms back to the source.
 
+use std::path::PathBuf;
+
 use askoala_core::{
     provider::{ActionOutcome, FormOutcome},
     view::{Action, FormValues},
@@ -15,6 +17,8 @@ pub struct RootEntry {
     pub key: String,
     pub name: String,
     pub subtitle: Option<String>,
+    /// Optional image file (e.g. cached favicon); falls back to `glyph`.
+    pub icon: Option<PathBuf>,
     pub glyph: Option<String>,
     /// Searched after the name.
     pub terms: Vec<String>,

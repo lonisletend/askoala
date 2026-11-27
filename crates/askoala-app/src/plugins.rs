@@ -52,10 +52,10 @@ impl Catalog {
             )
             .with_paster(platform.paster),
         );
-        let quicklinks = Arc::new(QuickLinks::new(
-            paths.config_dir.join("quicklinks.toml"),
-            platform.opener,
-        ));
+        let quicklinks = Arc::new(
+            QuickLinks::new(paths.config_dir.join("quicklinks.toml"), platform.opener)
+                .with_favicon_dir(paths.cache_dir.join("favicons")),
+        );
         let mut others: Vec<Arc<dyn Provider>> = vec![
             Arc::clone(&clip_stack) as Arc<dyn Provider>,
             Arc::clone(&quicklinks) as Arc<dyn Provider>,
