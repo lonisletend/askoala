@@ -263,6 +263,7 @@ impl Provider for ThemesProvider {
                 if prefers_dark { "Dark" } else { "Light" }
             ),
             Detail {
+                image: None,
                 body: "Switches with Settings → Appearance → Style.".to_owned(),
                 metadata: swatches(&system_theme),
             },
@@ -290,6 +291,7 @@ impl Provider for ThemesProvider {
                 &entry.name,
                 subtitle,
                 Detail {
+                    image: None,
                     body,
                     metadata: swatches(&resolved),
                 },

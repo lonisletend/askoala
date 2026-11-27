@@ -115,6 +115,7 @@ impl Provider for Lorem {
                 ),
                 icon: Some(Icon::Glyph("¶".to_owned())),
                 detail: Some(Detail {
+                    image: None,
                     body: std::iter::repeat_n(LONG_TEXT, n % 4 + 1)
                         .collect::<Vec<_>>()
                         .join("\n\n"),
@@ -161,6 +162,7 @@ impl Provider for About {
             Some(View::Detail(DetailView {
                 title: "Askoala".to_owned(),
                 detail: Detail {
+                    image: None,
                     body: format!("{LONG_TEXT}\n\nPress Escape to return to the search."),
                     metadata: vec![
                         ("Version".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),

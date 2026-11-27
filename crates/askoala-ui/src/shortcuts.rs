@@ -134,6 +134,7 @@ fn item(shortcut: &Shortcut, keys: &[String]) -> ListItem {
         subtitle: Some(subtitle.clone()),
         accessories,
         detail: Some(Detail {
+            image: None,
             body: subtitle,
             metadata: Vec::new(),
         }),

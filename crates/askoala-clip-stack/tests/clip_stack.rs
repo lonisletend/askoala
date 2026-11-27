@@ -12,6 +12,8 @@ use askoala_core::{
 struct FakePaster {
     target: Option<String>,
     pasted: Mutex<Vec<String>>,
+    pasted_images: Mutex<Vec<(String, Vec<u8>)>>,
+    copied_images: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl Paster for FakePaster {
@@ -21,6 +23,22 @@ impl Paster for FakePaster {
 
     fn paste(&self, text: &str) -> Result<bool, String> {
         self.pasted.lock().unwrap().push(text.to_owned());
+        Ok(true)
+    }
+
+    fn copy_image(&self, mime: &str, data: &[u8]) -> Result<(), String> {
+        self.copied_images
+            .lock()
+            .unwrap()
+            .push((mime.to_owned(), data.to_vec()));
+        Ok(())
+    }
+
+    fn paste_image(&self, mime: &str, data: &[u8]) -> Result<bool, String> {
+        self.pasted_images
+            .lock()
+            .unwrap()
+            .push((mime.to_owned(), data.to_vec()));
         Ok(true)
     }
 }
@@ -151,4 +169,45 @@ fn without_a_paste_target_copy_is_primary() {
     stack.record("text", "", false);
     let (all, _) = items(&stack, "");
     assert_eq!(all[0].actions[0].id, "copy");
+}
+
+#[test]
+fn records_previews_copies_and_pastes_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let paster = Arc::new(FakePaster {
+        target: Some("Browser".to_owned()),
+        ..FakePaster::default()
+    });
+    let history =
+        History::in_memory_with_images(config().limits, dir.path().to_path_buf()).unwrap();
+    let stack = ClipStack::with_history(Some(history), config())
+        .with_paster(Arc::clone(&paster) as Arc<dyn Paster>);
+
+    let mut png = Vec::from(*b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+    png.extend_from_slice(&800_u32.to_be_bytes());
+    png.extend_from_slice(&600_u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+    assert_eq!(
+        stack.record_image("image/png", &png, "firefox.desktop", false),
+        Recorded::Stored
+    );
+    let (found, _) = items(&stack, "png firefox");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].title, "Image (800×600)");
+    assert!(found[0].detail.as_ref().unwrap().image.is_some());
+    assert_eq!(found[0].actions[0].id, "paste");
+    assert_eq!(found[0].actions[1].id, "copy-image");
+
+    assert_eq!(
+        stack.invoke(&found[0].id, "copy-image"),
+        ActionOutcome::CloseWindow
+    );
+    assert_eq!(paster.copied_images.lock().unwrap().len(), 1);
+
+    assert_eq!(
+        stack.invoke(&found[0].id, "paste"),
+        ActionOutcome::CloseWindow
+    );
+    assert_eq!(paster.pasted_images.lock().unwrap().len(), 1);
 }

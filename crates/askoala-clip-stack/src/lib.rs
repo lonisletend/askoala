@@ -23,7 +23,7 @@ use askoala_core::{
 };
 use tracing::{info, warn};
 
-pub use crate::history::{Clip, History, Limits};
+pub use crate::history::{Clip, ClipKind, History, Limits, MAX_IMAGE_BYTES};
 
 pub const COMMAND_ID: &str = "clip-stack";
 const CLIP_PREFIX: &str = "clip:";
@@ -45,6 +45,25 @@ pub trait Paster: Send + Sync {
     ///
     /// Returns a message when the desktop shell call failed.
     fn paste(&self, text: &str) -> Result<bool, String>;
+
+    /// Puts image `data` on the clipboard without pasting.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the desktop shell call failed.
+    fn copy_image(&self, _mime: &str, _data: &[u8]) -> Result<(), String> {
+        Err("image clipboard requires the GNOME extension with clipboard-image-v1".to_owned())
+    }
+
+    /// Puts image `data` on the clipboard and pastes it into the previous
+    /// window. Returns `Ok(true)` when pasted, `Ok(false)` when only copied.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the desktop shell call failed.
+    fn paste_image(&self, _mime: &str, _data: &[u8]) -> Result<bool, String> {
+        Err("image clipboard requires the GNOME extension with clipboard-image-v1".to_owned())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -159,17 +178,47 @@ impl ClipStack {
         self.watching.load(Ordering::Acquire)
     }
 
-    /// Stores one copy unless paused, secret, excluded or invalid.
+    /// Stores one text copy unless paused, secret, excluded or invalid.
     pub fn record(&self, text: &str, source_app: &str, secret: bool) -> Recorded {
-        let Some(history) = &self.history else {
-            return Recorded::Skipped;
+        let Some((history, source_app)) = self.check_record(source_app, secret) else {
+            return self.rejection_reason(source_app, secret);
         };
-        let config = self.config();
-        if history.paused() || !config.record {
-            return Recorded::Paused;
+        match history.record(text, source_app, now()) {
+            Ok(true) => Recorded::Stored,
+            Ok(false) => Recorded::Skipped,
+            Err(error) => {
+                warn!(%error, "cannot store clipboard entry");
+                Recorded::Skipped
+            }
         }
-        if secret && config.skip_secrets {
-            return Recorded::Secret;
+    }
+
+    /// Stores one image copy unless paused, secret, excluded or invalid.
+    pub fn record_image(
+        &self,
+        mime: &str,
+        data: &[u8],
+        source_app: &str,
+        secret: bool,
+    ) -> Recorded {
+        let Some((history, source_app)) = self.check_record(source_app, secret) else {
+            return self.rejection_reason(source_app, secret);
+        };
+        match history.record_image(mime, data, source_app, now()) {
+            Ok(true) => Recorded::Stored,
+            Ok(false) => Recorded::Skipped,
+            Err(error) => {
+                warn!(%error, "cannot store clipboard image");
+                Recorded::Skipped
+            }
+        }
+    }
+
+    fn check_record<'a>(&self, source_app: &'a str, secret: bool) -> Option<(&History, &'a str)> {
+        let history = self.history.as_ref()?;
+        let config = self.config();
+        if history.paused() || !config.record || (secret && config.skip_secrets) {
+            return None;
         }
         // GNOME names windows without a desktop file `window:<n>`; that
         // identifies nothing once the window is gone.
@@ -185,16 +234,37 @@ impl ClipStack {
                 .iter()
                 .any(|app| app.strip_suffix(".desktop").unwrap_or(app) == bare)
         {
+            return None;
+        }
+        Some((history, source_app))
+    }
+
+    fn rejection_reason(&self, source_app: &str, secret: bool) -> Recorded {
+        let Some(history) = &self.history else {
+            return Recorded::Skipped;
+        };
+        let config = self.config();
+        if history.paused() || !config.record {
+            return Recorded::Paused;
+        }
+        if secret && config.skip_secrets {
+            return Recorded::Secret;
+        }
+        let source_app = if source_app.starts_with("window:") {
+            ""
+        } else {
+            source_app
+        };
+        let bare = source_app.strip_suffix(".desktop").unwrap_or(source_app);
+        if !bare.is_empty()
+            && config
+                .exclude_apps
+                .iter()
+                .any(|app| app.strip_suffix(".desktop").unwrap_or(app) == bare)
+        {
             return Recorded::Excluded;
         }
-        match history.record(text, source_app, now()) {
-            Ok(true) => Recorded::Stored,
-            Ok(false) => Recorded::Skipped,
-            Err(error) => {
-                warn!(%error, "cannot store clipboard entry");
-                Recorded::Skipped
-            }
-        }
+        Recorded::Skipped
     }
 
     fn set_notice(&self, text: impl Into<String>) {
@@ -241,6 +311,21 @@ impl ClipStack {
     }
 
     fn clip_item(clip: &Clip, target: Option<&str>, paused: bool, now: i64) -> ListItem {
+        match &clip.kind {
+            ClipKind::Text => Self::text_clip_item(clip, target, paused, now),
+            ClipKind::Image {
+                mime,
+                path,
+                width,
+                height,
+                byte_size,
+            } => Self::image_clip_item(
+                clip, mime, path, *width, *height, *byte_size, target, paused, now,
+            ),
+        }
+    }
+
+    fn text_clip_item(clip: &Clip, target: Option<&str>, paused: bool, now: i64) -> ListItem {
         let first_line = clip
             .text
             .lines()
@@ -289,6 +374,7 @@ impl ClipStack {
                 .collect(),
             detail: Some(Detail {
                 body,
+                image: None,
                 metadata: vec![
                     ("Characters".to_owned(), characters.to_string()),
                     ("Lines".to_owned(), clip.text.lines().count().to_string()),
@@ -300,6 +386,76 @@ impl ClipStack {
                     ("First copied".to_owned(), ago(now - clip.first_copied)),
                     ("Last copied".to_owned(), ago(now - clip.last_copied)),
                 ],
+            }),
+            actions,
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper for image clip metadata"
+    )]
+    fn image_clip_item(
+        clip: &Clip,
+        mime: &str,
+        path: &Path,
+        width: u32,
+        height: u32,
+        byte_size: usize,
+        target: Option<&str>,
+        paused: bool,
+        now: i64,
+    ) -> ListItem {
+        let format = image_format_label(mime);
+        let title = if width > 0 && height > 0 {
+            format!("Image ({width}×{height})")
+        } else {
+            format!("Image ({format})")
+        };
+        let source = source_name(&clip.source_app);
+        let mut actions = Vec::new();
+        if let Some(target) = target {
+            actions.push(Action::provider("paste", format!("Paste to {target}")));
+        }
+        actions.push(Action::provider("copy-image", "Copy Image"));
+        actions.push(Action::provider("delete", "Delete Entry"));
+        actions.push(if paused {
+            Action::provider("resume", "Resume History")
+        } else {
+            Action::provider("pause", "Pause History")
+        });
+        actions.push(Action::provider("clear", "Clear History…"));
+        let mut accessories = vec![format.to_owned()];
+        if clip.copies > 1 {
+            accessories.push(format!("×{}", clip.copies));
+        }
+        let mut metadata = vec![("Format".to_owned(), format.to_owned())];
+        if width > 0 && height > 0 {
+            metadata.push(("Dimensions".to_owned(), format!("{width} × {height}")));
+        }
+        metadata.extend([
+            ("Size".to_owned(), format_bytes(byte_size)),
+            ("Copied".to_owned(), format!("{} times", clip.copies)),
+            (
+                "Source".to_owned(),
+                source.clone().unwrap_or_else(|| "unknown".to_owned()),
+            ),
+            ("First copied".to_owned(), ago(now - clip.first_copied)),
+            ("Last copied".to_owned(), ago(now - clip.last_copied)),
+        ]);
+        ListItem {
+            id: format!("{CLIP_PREFIX}{}", clip.id),
+            title,
+            subtitle: Some(match &source {
+                Some(source) => format!("{source} · {}", ago(now - clip.last_copied)),
+                None => ago(now - clip.last_copied),
+            }),
+            icon: Some(Icon::File(path.to_path_buf())),
+            accessories,
+            detail: Some(Detail {
+                body: String::new(),
+                image: Some(path.to_path_buf()),
+                metadata,
             }),
             actions,
         }
@@ -326,6 +482,7 @@ impl ClipStack {
                 None => return ActionOutcome::KeepOpen,
             },
             "paste" => return self.paste(history, item_id),
+            "copy-image" => return self.copy_image(history, item_id),
             _ => return ActionOutcome::KeepOpen,
         };
         match result {
@@ -339,13 +496,20 @@ impl ClipStack {
     }
 
     fn paste(&self, history: &History, item_id: &str) -> ActionOutcome {
-        let Some(text) = clip_id(item_id).and_then(|id| history.get(id).ok().flatten()) else {
+        let Some(clip) = clip_id(item_id).and_then(|id| history.get_clip(id).ok().flatten()) else {
             return ActionOutcome::KeepOpen;
         };
         let Some(paster) = &self.paster else {
             return ActionOutcome::KeepOpen;
         };
-        match paster.paste(&text) {
+        let result = match &clip.kind {
+            ClipKind::Text => paster.paste(&clip.text),
+            ClipKind::Image { mime, path, .. } => match std::fs::read(path) {
+                Ok(data) => paster.paste_image(mime, &data),
+                Err(error) => Err(format!("cannot read stored image: {error}")),
+            },
+        };
+        match result {
             Ok(true) => ActionOutcome::CloseWindow,
             Ok(false) => {
                 info!("no window to paste into; the entry was copied");
@@ -358,6 +522,30 @@ impl ClipStack {
             }
         }
     }
+
+    fn copy_image(&self, history: &History, item_id: &str) -> ActionOutcome {
+        let Some(clip) = clip_id(item_id).and_then(|id| history.get_clip(id).ok().flatten()) else {
+            return ActionOutcome::KeepOpen;
+        };
+        let ClipKind::Image { mime, path, .. } = &clip.kind else {
+            return ActionOutcome::KeepOpen;
+        };
+        let Some(paster) = &self.paster else {
+            return ActionOutcome::KeepOpen;
+        };
+        let result = match std::fs::read(path) {
+            Ok(data) => paster.copy_image(mime, &data),
+            Err(error) => Err(format!("cannot read stored image: {error}")),
+        };
+        match result {
+            Ok(()) => ActionOutcome::CloseWindow,
+            Err(error) => {
+                warn!(%error, "copy image failed");
+                self.set_notice(format!("Copy failed: {error}"));
+                ActionOutcome::Refresh
+            }
+        }
+    }
 }
 
 impl Provider for ClipStack {
@@ -365,7 +553,7 @@ impl Provider for ClipStack {
         CommandInfo {
             id: COMMAND_ID.to_owned(),
             name: "Clipboard History".to_owned(),
-            description: "Search, paste and manage copied text".to_owned(),
+            description: "Search, paste and manage copied text and images".to_owned(),
             aliases: vec!["clip".to_owned()],
             argument_mode: ArgumentMode::Optional,
             icon: Some(Icon::Glyph("⧉".to_owned())),
@@ -395,16 +583,13 @@ impl Provider for ClipStack {
         items.extend(
             clips
                 .iter()
-                .filter(|clip| {
-                    let text = clip.text.to_lowercase();
-                    terms.iter().all(|term| text.contains(term.as_str()))
-                })
+                .filter(|clip| matches_query(clip, &terms))
                 .map(|clip| Self::clip_item(clip, target.as_deref(), paused, now)),
         );
         let empty_text = if !terms.is_empty() {
-            format!("No copied text matches “{}”", query.trim())
+            format!("No clipboard entry matches “{}”", query.trim())
         } else if self.watching.load(Ordering::Acquire) {
-            "Nothing copied yet. Copy some text and it shows up here.".to_owned()
+            "Nothing copied yet. Copy text or an image and it shows up here.".to_owned()
         } else {
             "Clipboard history needs the Askoala GNOME extension with clipboard-v1; \
              copies are not recorded right now."
@@ -430,6 +615,48 @@ impl Provider for ClipStack {
 
 fn clip_id(item_id: &str) -> Option<i64> {
     item_id.strip_prefix(CLIP_PREFIX)?.parse().ok()
+}
+
+fn matches_query(clip: &Clip, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let haystack = match &clip.kind {
+        ClipKind::Text => clip.text.to_lowercase(),
+        ClipKind::Image {
+            mime,
+            width,
+            height,
+            ..
+        } => format!(
+            "image {} {width}x{height} {}",
+            image_format_label(mime).to_lowercase(),
+            clip.source_app.to_lowercase()
+        ),
+    };
+    terms.iter().all(|term| haystack.contains(term.as_str()))
+}
+
+fn image_format_label(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "PNG",
+        "image/jpeg" => "JPEG",
+        "image/webp" => "WebP",
+        _ => "Image",
+    }
+}
+
+fn format_bytes(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    if bytes >= MIB {
+        let tenths = (bytes * 10) / MIB;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else if bytes >= KIB {
+        format!("{} KiB", bytes.div_ceil(KIB))
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// `org.gnome.TextEditor.desktop` → `TextEditor`; empty → `None`.

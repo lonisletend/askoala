@@ -726,7 +726,27 @@ impl LauncherView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_sm().child(detail.body.clone()))
+            .children(detail.image.clone().map(|path| {
+                div()
+                    .w_full()
+                    .max_h(px(220.0))
+                    .p_2()
+                    .rounded(px(theme::active().metrics.row_radius))
+                    .bg(theme::active().colors.field)
+                    .border_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(
+                        img(path)
+                            .max_w_full()
+                            .max_h(px(200.0))
+                            .object_fit(ObjectFit::Contain),
+                    )
+            }))
+            .children((!detail.body.is_empty()).then(|| div().text_sm().child(detail.body.clone())))
             .children((!detail.metadata.is_empty()).then(|| {
                 div()
                     .flex()

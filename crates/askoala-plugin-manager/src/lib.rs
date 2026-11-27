@@ -81,6 +81,7 @@ impl PluginManager {
             icon: Some(Icon::Glyph("◎".to_owned())),
             accessories: vec!["GNOME".to_owned()],
             detail: Some(Detail {
+                image: None,
                 body: "What the Askoala GNOME Shell extension currently provides. \
                        `askoala doctor` prints the same with more detail."
                     .to_owned(),
@@ -145,6 +146,7 @@ impl PluginManager {
                 icon: Some(Icon::Glyph("!".to_owned())),
                 accessories: vec!["Problem".to_owned()],
                 detail: Some(Detail {
+                    image: None,
                     body: problem.clone(),
                     metadata: vec![("Directory".to_owned(), dir.display().to_string())],
                 }),
@@ -205,6 +207,7 @@ impl PluginManager {
                     icon: Some(glyph(manifest.icon.as_deref(), &manifest.name)),
                     accessories: vec!["Package".to_owned()],
                     detail: Some(Detail {
+                        image: None,
                         body: format!(
                             "{}\n\nInstalling grants every capability listed here. \
                              You can revoke them later from this command.",
@@ -222,6 +225,7 @@ impl PluginManager {
                 icon: Some(Icon::Glyph("!".to_owned())),
                 accessories: vec!["Package".to_owned()],
                 detail: Some(Detail {
+                    image: None,
                     body: error.to_string(),
                     metadata: vec![("Package".to_owned(), display.clone())],
                 }),
@@ -412,6 +416,7 @@ fn notice_item(notice: Notice) -> ListItem {
         icon: Some(Icon::Glyph(if notice.ok { "✓" } else { "!" }.to_owned())),
         accessories: vec![if notice.ok { "Done" } else { "Failed" }.to_owned()],
         detail: Some(Detail {
+            image: None,
             body: notice.text.clone(),
             metadata: Vec::new(),
         }),
@@ -549,7 +554,11 @@ fn plugin_item(status: &PluginStatus, settings: Option<Form>) -> ListItem {
             manifest.version.clone(),
             state_label(status).to_owned(),
         ],
-        detail: Some(Detail { body, metadata }),
+        detail: Some(Detail {
+            body,
+            image: None,
+            metadata,
+        }),
         actions,
     }
 }
@@ -562,6 +571,7 @@ fn builtin_item(info: &CommandInfo) -> ListItem {
         icon: info.icon.clone(),
         accessories: vec!["Built-in".to_owned()],
         detail: Some(Detail {
+            image: None,
             body: format!(
                 "{}\n\nBuilt-in commands are part of Askoala and cannot be disabled or \
                  uninstalled.",

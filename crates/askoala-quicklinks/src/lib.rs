@@ -255,6 +255,7 @@ impl QuickLinks {
                 .into_iter()
                 .collect(),
             detail: Some(Detail {
+                image: None,
                 body: link.url.clone(),
                 metadata: vec![
                     ("Name".to_owned(), link.name.clone()),
@@ -348,6 +349,7 @@ impl Provider for QuickLinks {
                 subtitle: Some(error.clone()),
                 icon: Some(Icon::Glyph("!".to_owned())),
                 detail: Some(Detail {
+                    image: None,
                     body: format!(
                         "{error}\n\nThe last valid links stay in use until the file is fixed."
                     ),

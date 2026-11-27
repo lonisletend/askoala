@@ -173,6 +173,7 @@ impl SettingsProvider {
             icon: Some(Icon::Glyph(section_glyph(setting.section).to_owned())),
             accessories,
             detail: Some(Detail {
+                image: None,
                 body: setting.description.to_owned(),
                 metadata: vec![
                     ("Value".to_owned(), shown),
@@ -239,6 +240,7 @@ impl SettingsProvider {
             icon: Some(Icon::Glyph(section_glyph(Section::General).to_owned())),
             accessories: vec![shown.clone()],
             detail: Some(Detail {
+                image: None,
                 body,
                 metadata: vec![
                     ("Value".to_owned(), shown),
@@ -264,6 +266,7 @@ impl SettingsProvider {
             icon: Some(Icon::Glyph("ⓘ".to_owned())),
             accessories: vec![format!("Askoala {}", env!("CARGO_PKG_VERSION"))],
             detail: Some(Detail {
+                image: None,
                 body: "Every setting here is stored in this file. Edits by hand apply the next \
                        time Askoala opens."
                     .to_owned(),

@@ -21,9 +21,10 @@ use askoala_core::{
 };
 use askoala_launch::AppActivator;
 use askoala_platform_linux::{
-    APP_LAUNCH_CAPABILITY, CLIPBOARD_CAPABILITY, ClipboardWatch, GNOME_SUPERVISOR, GnomeExtension,
-    LAUNCHER_SUPERVISOR_CAPABILITY, PASTE_CAPABILITY, SUPERVISOR_ENV, URI_OPEN_CAPABILITY,
-    WINDOW_POSITION_CAPABILITY, WINDOW_STYLE_CAPABILITY, watch_extension,
+    APP_LAUNCH_CAPABILITY, CLIPBOARD_CAPABILITY, ClipboardPayload, ClipboardWatch,
+    GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, PASTE_CAPABILITY,
+    SUPERVISOR_ENV, URI_OPEN_CAPABILITY, WINDOW_POSITION_CAPABILITY, WINDOW_STYLE_CAPABILITY,
+    watch_extension,
 };
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
@@ -531,7 +532,14 @@ fn config_modified(paths: &AppPaths) -> Option<std::time::SystemTime> {
 
 fn start_clipboard_watch(clip_stack: Arc<ClipStack>) -> Option<ClipboardWatch> {
     ClipboardWatch::start(move |event| {
-        let recorded = clip_stack.record(&event.text, &event.source_app, event.secret);
+        let recorded = match &event.payload {
+            ClipboardPayload::Text(text) => {
+                clip_stack.record(text, &event.source_app, event.secret)
+            }
+            ClipboardPayload::Image { mime, data } => {
+                clip_stack.record_image(mime, data, &event.source_app, event.secret)
+            }
+        };
         tracing::debug!(?recorded, source = %event.source_app, "clipboard changed");
     })
     .inspect_err(|error| warn!(%error, "clipboard watcher unavailable"))
@@ -579,6 +587,27 @@ impl Paster for ShellPaster {
         let extension = GnomeExtension::connect().map_err(|error| error.to_string())?;
         let result = extension.paste(text).map_err(|error| error.to_string())?;
         info!(%result, "pasting through GNOME Shell");
+        Ok(result == "scheduled")
+    }
+
+    fn copy_image(&self, mime: &str, data: &[u8]) -> Result<(), String> {
+        let extension = GnomeExtension::connect().map_err(|error| error.to_string())?;
+        if extension
+            .copy_image(mime, data)
+            .map_err(|error| error.to_string())?
+        {
+            Ok(())
+        } else {
+            Err("GNOME Shell refused to copy the image".to_owned())
+        }
+    }
+
+    fn paste_image(&self, mime: &str, data: &[u8]) -> Result<bool, String> {
+        let extension = GnomeExtension::connect().map_err(|error| error.to_string())?;
+        let result = extension
+            .paste_image(mime, data)
+            .map_err(|error| error.to_string())?;
+        info!(%result, "pasting image through GNOME Shell");
         Ok(result == "scheduled")
     }
 }

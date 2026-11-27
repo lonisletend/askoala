@@ -34,6 +34,7 @@ impl Plugin for WordCount {
             title: summary.clone(),
             subtitle: Some(format!("Enter copies the counts ({copied} copied so far)")),
             detail: Some(Detail {
+                image: None,
                 body: text.to_owned(),
                 metadata: vec![
                     ("Words".to_owned(), words.to_string()),

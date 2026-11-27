@@ -68,6 +68,7 @@ impl Plugin for Hello {
                 subtitle: Some(format!("Greeted {count} times; Enter counts one more")),
                 accessories: vec!["storage".to_owned()],
                 detail: Some(Detail {
+                    image: None,
                     body: "This item comes from a separate process speaking protocol v1.\n\n\
                          The counter lives in the plugin's private storage, reached through \
                          the host's storage capability."

@@ -20,6 +20,7 @@ const CAPABILITIES = [
     'window-position-v1',
     'app-launch-v1',
     'clipboard-v1',
+    'clipboard-image-v1',
     'paste-v1',
     'uri-open-v1',
 ];
@@ -28,6 +29,9 @@ const CAPABILITIES = [
 const SECRET_MIME_TYPE = 'x-kde-passwordManagerHint';
 // Copies larger than this are not forwarded to the daemon.
 const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
+const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+const PLAIN_TEXT_MIME_TYPES = ['text/plain;charset=utf-8', 'text/plain'];
 // Paste waits for the target window to take focus, polling this often...
 const PASTE_POLL_MS = 30;
 // ...for at most this long; the text stays on the clipboard either way.
@@ -87,12 +91,28 @@ const INTERFACE_XML = `
       <arg name="text" type="s" direction="in"/>
       <arg name="result" type="s" direction="out"/>
     </method>
+    <method name="CopyImage">
+      <arg name="mime" type="s" direction="in"/>
+      <arg name="data" type="ay" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
+    <method name="PasteImage">
+      <arg name="mime" type="s" direction="in"/>
+      <arg name="data" type="ay" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
     <method name="OpenUri">
       <arg name="uri" type="s" direction="in"/>
       <arg name="result" type="s" direction="out"/>
     </method>
     <signal name="ClipboardChanged">
       <arg name="text" type="s"/>
+      <arg name="source_app" type="s"/>
+      <arg name="secret" type="b"/>
+    </signal>
+    <signal name="ClipboardImageChanged">
+      <arg name="mime" type="s"/>
+      <arg name="data" type="ay"/>
       <arg name="source_app" type="s"/>
       <arg name="secret" type="b"/>
     </signal>
@@ -329,6 +349,27 @@ export default class AskoalaExtension extends Extension {
             return 'copied';
         this._clipboard.set_text(St.ClipboardType.CLIPBOARD, text);
         this._clipboard.set_text(St.ClipboardType.PRIMARY, text);
+        return this._pasteIntoPrevious(() => this._pressShiftInsert());
+    }
+
+    // Puts image `data` with `mime` on the clipboard.
+    CopyImage(mime, data) {
+        if (Main.sessionMode.isLocked || !mime || !data || data.length === 0)
+            return false;
+        this._clipboard.set_content(St.ClipboardType.CLIPBOARD, mime, GLib.Bytes.new(data));
+        return true;
+    }
+
+    // Puts image `data` on the clipboard, focuses the previous window and
+    // presses Ctrl+V (GUI apps paste images on Ctrl+V rather than Shift+Insert).
+    PasteImage(mime, data) {
+        if (Main.sessionMode.isLocked || !mime || !data || data.length === 0)
+            return 'copied';
+        this._clipboard.set_content(St.ClipboardType.CLIPBOARD, mime, GLib.Bytes.new(data));
+        return this._pasteIntoPrevious(() => this._pressCtrlV());
+    }
+
+    _pasteIntoPrevious(pressKeys) {
         const target = this._previousWindow;
         if (!target)
             return 'copied';
@@ -341,14 +382,14 @@ export default class AskoalaExtension extends Extension {
             if (global.display.focus_window !== target) {
                 if (GLib.get_monotonic_time() < deadline)
                     return GLib.SOURCE_CONTINUE;
-                console.warn('Askoala: paste target did not take focus; text left on the clipboard');
+                console.warn('Askoala: paste target did not take focus; content left on the clipboard');
                 this._pasteSourceId = 0;
                 return GLib.SOURCE_REMOVE;
             }
             this._pasteSourceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PASTE_SETTLE_MS, () => {
                 this._pasteSourceId = 0;
                 if (global.display.focus_window === target)
-                    this._pressShiftInsert();
+                    pressKeys();
                 return GLib.SOURCE_REMOVE;
             });
             return GLib.SOURCE_REMOVE;
@@ -363,6 +404,15 @@ export default class AskoalaExtension extends Extension {
         press(Clutter.KEY_Insert, Clutter.KeyState.PRESSED);
         press(Clutter.KEY_Insert, Clutter.KeyState.RELEASED);
         press(Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
+    }
+
+    _pressCtrlV() {
+        const time = GLib.get_monotonic_time();
+        const press = (key, state) => this._virtualKeyboard.notify_keyval(time, key, state);
+        press(Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
+        press(Clutter.KEY_v, Clutter.KeyState.PRESSED);
+        press(Clutter.KEY_v, Clutter.KeyState.RELEASED);
+        press(Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
     }
 
     _watchClipboard(sender) {
@@ -395,6 +445,27 @@ export default class AskoalaExtension extends Extension {
         const source = appId && !appId.startsWith('window:')
             ? appId
             : focused?.get_wm_class() ?? '';
+        const imageMime = IMAGE_MIME_TYPES.find(mime => mimeTypes.includes(mime));
+        const hasPlainText = PLAIN_TEXT_MIME_TYPES.some(mime => mimeTypes.includes(mime));
+        if (imageMime && !hasPlainText) {
+            if (secret) {
+                Gio.DBus.session.emit_signal(
+                    watcher, OBJECT_PATH, BUS_NAME, 'ClipboardImageChanged',
+                    new GLib.Variant('(saysb)', [imageMime, new Uint8Array(), source, true]));
+                return;
+            }
+            this._clipboard.get_content(St.ClipboardType.CLIPBOARD, imageMime, (_clipboard, bytes) => {
+                if (!bytes || this._clipboardWatcher !== watcher)
+                    return;
+                const data = bytes.toArray();
+                if (!data || data.length === 0 || data.length > MAX_CLIPBOARD_IMAGE_BYTES)
+                    return;
+                Gio.DBus.session.emit_signal(
+                    watcher, OBJECT_PATH, BUS_NAME, 'ClipboardImageChanged',
+                    new GLib.Variant('(saysb)', [imageMime, data, source, false]));
+            });
+            return;
+        }
         this._clipboard.get_text(St.ClipboardType.CLIPBOARD, (_clipboard, text) => {
             if (!text || this._clipboardWatcher !== watcher || text.length > MAX_CLIPBOARD_BYTES)
                 return;

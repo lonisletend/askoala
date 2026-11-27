@@ -40,6 +40,8 @@ pub const APP_LAUNCH_CAPABILITY: &str = "app-launch-v1";
 /// `WatchClipboard` and the `ClipboardChanged` signal, sent only to the
 /// daemon the extension supervises.
 pub const CLIPBOARD_CAPABILITY: &str = "clipboard-v1";
+/// `ClipboardImageChanged`, `CopyImage`, and `PasteImage`.
+pub const CLIPBOARD_IMAGE_CAPABILITY: &str = "clipboard-image-v1";
 /// `GetPasteTarget` and `Paste`: paste into the window active before Askoala.
 pub const PASTE_CAPABILITY: &str = "paste-v1";
 /// `OpenUri`: open a link with its default handler and focus.
@@ -228,6 +230,26 @@ impl GnomeExtension {
         self.call("Paste", &(text,))
     }
 
+    /// Puts image `data` with `mime` on the clipboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn copy_image(&self, mime: &str, data: &[u8]) -> Result<bool, PlatformError> {
+        self.call("CopyImage", &(mime, data))
+    }
+
+    /// Puts image `data` on the clipboard and pastes it into the previous
+    /// window (`Ctrl+V`). Returns `scheduled`, or `copied` when there is no
+    /// target window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn paste_image(&self, mime: &str, data: &[u8]) -> Result<String, PlatformError> {
+        self.call("PasteImage", &(mime, data))
+    }
+
     fn call<B, R>(&self, method: &str, body: &B) -> Result<R, PlatformError>
     where
         B: serde::ser::Serialize + zbus::zvariant::DynamicType,
@@ -342,10 +364,17 @@ pub fn watch_dark_style(on_change: impl Fn(bool) + Send + 'static) {
     );
 }
 
-/// A copy reported by the extension. Secrets carry no text.
+/// Content of a clipboard copy reported by the extension.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClipboardPayload {
+    Text(String),
+    Image { mime: String, data: Vec<u8> },
+}
+
+/// A copy reported by the extension. Secrets carry no payload data.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardEvent {
-    pub text: String,
+    pub payload: ClipboardPayload,
     /// Desktop id (or WM class) of the focused app when the copy happened.
     pub source_app: String,
     /// Marked by a password manager (`x-kde-passwordManagerHint`).
@@ -405,7 +434,6 @@ fn read_clipboard(
         .msg_type(MessageType::Signal)
         .interface(GNOME_PLATFORM_INTERFACE)?
         .path(GNOME_PLATFORM_OBJECT_PATH)?
-        .member("ClipboardChanged")?
         .build();
     let bus = DBusProxy::new(connection)?;
     // Only the current owner of the extension's name may report copies.
@@ -429,16 +457,34 @@ fn read_clipboard(
             continue;
         };
         if !is_extension(sender.as_str()) {
-            warn!(%sender, "ignoring ClipboardChanged from another client");
+            warn!(%sender, "ignoring clipboard signal from another client");
             continue;
         }
-        match message.body().deserialize::<(String, String, bool)>() {
-            Ok((text, source_app, secret)) => on_change(ClipboardEvent {
-                text,
-                source_app,
-                secret,
-            }),
-            Err(error) => warn!(%error, "malformed ClipboardChanged"),
+        match header.member().map(zbus::names::MemberName::as_str) {
+            Some("ClipboardChanged") => {
+                match message.body().deserialize::<(String, String, bool)>() {
+                    Ok((text, source_app, secret)) => on_change(ClipboardEvent {
+                        payload: ClipboardPayload::Text(text),
+                        source_app,
+                        secret,
+                    }),
+                    Err(error) => warn!(%error, "malformed ClipboardChanged"),
+                }
+            }
+            Some("ClipboardImageChanged") => {
+                match message
+                    .body()
+                    .deserialize::<(String, Vec<u8>, String, bool)>()
+                {
+                    Ok((mime, data, source_app, secret)) => on_change(ClipboardEvent {
+                        payload: ClipboardPayload::Image { mime, data },
+                        source_app,
+                        secret,
+                    }),
+                    Err(error) => warn!(%error, "malformed ClipboardImageChanged"),
+                }
+            }
+            _ => {}
         }
     }
     Ok(())

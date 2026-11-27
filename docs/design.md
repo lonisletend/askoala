@@ -550,7 +550,7 @@ GNOME 完整后端流程：
 - 通过 `com.lonestack.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小
   D-Bus 接口。
 
-协议版本 2，扩展包版本 16：
+协议版本 2，扩展包版本 17：
 
 | 方法 | 签名 | capability |
 | --- | --- | --- |
@@ -564,8 +564,11 @@ GNOME 完整后端流程：
 | `WatchClipboard` | `() -> b`；只接受扩展自己启动的 daemon（按调用方 PID 核对） | `clipboard-v1` |
 | `OpenUri` | `(s uri) -> s`，`opened`/`locked`/`failed`；用 Shell launch context 打开默认程序 | `uri-open-v1` |
 | 信号 `ClipboardChanged` | `(s text, s source_app, b secret)`，只发给 `WatchClipboard` 的调用方；secret 时 text 为空 | `clipboard-v1` |
+| 信号 `ClipboardImageChanged` | `(s mime, ay data, s source_app, b secret)`，支持 PNG/JPEG/WebP，单张上限 8 MiB | `clipboard-image-v1` |
 | `GetPasteTarget` | `() -> s`，目标应用名，无目标为空 | `paste-v1` |
 | `Paste` | `(s text) -> s`，`scheduled` 或无目标时 `copied` | `paste-v1` |
+| `CopyImage` | `(s mime, ay data) -> b`，将图片写回剪贴板 | `clipboard-image-v1` |
+| `PasteImage` | `(s mime, ay data) -> s`，写回剪贴板后切回目标窗口并发送 Ctrl+V | `clipboard-image-v1` |
 
 调用方不能只依赖扩展包版本判断能力，必须同时检查协议版本和 capability。daemon
 监听扩展总线名的 owner 变化，扩展重新出现时重新配置并尝试移交给受监管 daemon。

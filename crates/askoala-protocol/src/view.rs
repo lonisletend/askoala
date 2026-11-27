@@ -80,6 +80,9 @@ impl Action {
 pub struct Detail {
     /// Plain text; wrapped by the host.
     pub body: String,
+    /// Optional image file shown above `body` in the detail pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<PathBuf>,
     pub metadata: Vec<(String, String)>,
 }
 
