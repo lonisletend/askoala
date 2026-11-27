@@ -803,9 +803,8 @@ impl LauncherView {
             .flex()
             .items_center()
             .gap_3()
-            .when(!compact, |footer| {
-                footer.border_t_1().border_color(theme::separator())
-            })
+            .border_t_1()
+            .border_color(theme::separator())
             .text_xs()
             .text_color(theme::muted())
             .child(div().flex_none().text_color(theme::muted()).child(name))
