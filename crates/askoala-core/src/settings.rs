@@ -111,6 +111,13 @@ pub static SETTINGS: &[Setting] = &[
         },
     ),
     setting(
+        "window.compact_mode",
+        Section::General,
+        "Compact Mode",
+        "Show only the search bar and footer when opened; expand the list once you start typing.",
+        Kind::Bool,
+    ),
+    setting(
         "window.vertical_position",
         Section::General,
         "Vertical Position",

@@ -80,10 +80,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent boolean daemon flags"
+)]
 struct DaemonOptions {
     hide_on_focus_loss: bool,
     restore_query: Duration,
     vertical_position: u8,
+    compact_mode: bool,
     /// Started by the GNOME extension, which keeps the window out of the
     /// window list. Only such a daemon may replace another one.
     supervised: bool,
@@ -108,6 +113,7 @@ fn run_daemon() -> Result<ExitCode> {
         hide_on_focus_loss: config.window.hide_on_focus_loss,
         restore_query: Duration::from_secs(config.window.restore_query_seconds),
         vertical_position: config.window.vertical_position,
+        compact_mode: config.window.compact_mode,
         supervised: std::env::var(SUPERVISOR_ENV).is_ok_and(|value| value == GNOME_SUPERVISOR),
         config_invalid: config_error.is_some(),
     };
@@ -172,7 +178,7 @@ fn run_daemon() -> Result<ExitCode> {
                     DaemonEvent::ExtensionAppeared => Daemon::attach_extension(&daemon, cx),
                     DaemonEvent::PluginsChanged => daemon.borrow_mut().reload_plugins(),
                     DaemonEvent::ThemeChanged => cx.refresh_windows(),
-                    DaemonEvent::ConfigChanged => Daemon::reload_config(&daemon),
+                    DaemonEvent::ConfigChanged => Daemon::reload_config(&daemon, cx),
                     DaemonEvent::Restart => {
                         info!("restarting on request");
                         cx.quit();
@@ -309,12 +315,12 @@ impl Daemon {
 
     /// Applies `config.toml` again; settings marked "after restart" (plugin
     /// limits and sandbox) stay as they were until the next start.
-    fn reload_config(daemon: &SharedDaemon) {
+    fn reload_config(daemon: &SharedDaemon, cx: &mut App) {
         let (config, error) = AppConfig::load_or_default(&daemon.borrow().paths);
         if let Some(error) = &error {
             warn!(%error, "invalid configuration; using defaults until it is fixed");
         }
-        let position_changed = {
+        let (position_changed, open_handle, compact_mode) = {
             let mut state = daemon.borrow_mut();
             state.config_modified = config_modified(&state.paths);
             let options = &mut state.options;
@@ -322,14 +328,24 @@ impl Daemon {
             options.restore_query = Duration::from_secs(config.window.restore_query_seconds);
             let changed = options.vertical_position != config.window.vertical_position;
             options.vertical_position = config.window.vertical_position;
+            options.compact_mode = config.window.compact_mode;
             options.config_invalid = error.is_some();
             state.themes.set_configured(&config.appearance.theme);
             state
                 .catalog
                 .clip_stack()
                 .set_config(plugins::clip_config(&config.clipboard));
-            changed
+            (
+                changed,
+                state.window.as_ref().map(|window| window.handle),
+                config.window.compact_mode,
+            )
         };
+        if let Some(handle) = open_handle {
+            let _ = handle.update(cx, |view, _window, cx| {
+                view.set_compact_mode(compact_mode, cx);
+            });
+        }
         if position_changed && let Ok(extension) = GnomeExtension::connect() {
             let position = daemon.borrow().options.vertical_position;
             sync_window_position(&extension, position);
@@ -344,7 +360,7 @@ impl Daemon {
             config_modified(&state.paths) != state.config_modified
         };
         if stale {
-            Self::reload_config(daemon);
+            Self::reload_config(daemon, cx);
         }
         let (window_options, query) = {
             let daemon = daemon.borrow();
@@ -364,6 +380,7 @@ impl Daemon {
                 LauncherOptions {
                     backend: backend.into(),
                     hide_on_focus_loss: daemon.options.hide_on_focus_loss,
+                    compact_mode: daemon.options.compact_mode,
                     providers: Arc::clone(&daemon.providers),
                 },
                 daemon

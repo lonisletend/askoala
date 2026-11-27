@@ -98,6 +98,8 @@ pub struct WindowConfig {
     /// Vertical placement on the current monitor in percent (`0` top, `50`
     /// center, `100` bottom). Applied by the GNOME extension.
     pub vertical_position: u8,
+    /// Show only the input bar and footer at root until the user starts typing.
+    pub compact_mode: bool,
 }
 
 impl Default for WindowConfig {
@@ -106,6 +108,7 @@ impl Default for WindowConfig {
             hide_on_focus_loss: true,
             restore_query_seconds: 90,
             vertical_position: 30,
+            compact_mode: false,
         }
     }
 }

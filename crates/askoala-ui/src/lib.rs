@@ -25,10 +25,10 @@ use askoala_core::{
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Hsla, ImageSource, ObjectFit, Render, ScrollHandle, ScrollStrategy, SharedString,
-    Subscription, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, hsla, img, point,
-    prelude::*, px, size, uniform_list,
+    Focusable, Hsla, ImageSource, MouseButton, ObjectFit, Render, ScrollHandle, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, hsla,
+    img, point, prelude::*, px, size, uniform_list,
 };
 use tracing::{debug, warn};
 
@@ -83,6 +83,8 @@ pub struct LauncherOptions {
     /// Diagnostic label shown in the footer.
     pub backend: SharedString,
     pub hide_on_focus_loss: bool,
+    /// Hide the results list at root until the user starts typing.
+    pub compact_mode: bool,
     pub providers: Arc<ProviderSet>,
 }
 
@@ -114,6 +116,7 @@ pub struct LauncherView {
     list_scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     backend: SharedString,
+    compact_mode: bool,
     was_active: bool,
     /// Provider actions still running on background threads.
     running_actions: usize,
@@ -215,6 +218,7 @@ impl LauncherView {
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             backend: options.backend.clone(),
+            compact_mode: options.compact_mode,
             was_active: false,
             running_actions: 0,
             query_started: Cell::new(None),
@@ -239,6 +243,23 @@ impl LauncherView {
             .session
             .apply_request(request.plugin.as_deref(), request.query.as_deref());
         self.perform(effect, cx);
+    }
+
+    /// Updates compact mode on an open window after a settings change.
+    pub fn set_compact_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.compact_mode != enabled {
+            self.compact_mode = enabled;
+            cx.notify();
+        }
+    }
+
+    /// True when the list body is collapsed (compact mode at root with empty input).
+    fn is_compact(&self) -> bool {
+        self.compact_mode
+            && self.form.is_none()
+            && self.session.locked_command().is_none()
+            && self.session.action_cursor().is_none()
+            && self.session.input().trim().is_empty()
     }
 
     /// First query of a new window: the request wins over the saved input.
@@ -453,6 +474,9 @@ impl LauncherView {
     /// Scrolls only when the selection leaves the viewport, and then just
     /// enough to show it at the edge it crossed, like Raycast and VS Code.
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.is_compact() {
+            return;
+        }
         self.session.move_selection(delta);
         let strategy = if delta > 0 {
             ScrollStrategy::Bottom
@@ -465,7 +489,7 @@ impl LauncherView {
     }
 
     fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
-        if self.form.is_some() {
+        if self.form.is_some() || self.is_compact() {
             return;
         }
         let effect = self.session.confirm();
@@ -473,7 +497,7 @@ impl LauncherView {
     }
 
     fn toggle_actions(&mut self, _: &ToggleActions, _: &mut Window, cx: &mut Context<Self>) {
-        if self.form.is_some() {
+        if self.form.is_some() || self.is_compact() {
             return;
         }
         self.session.toggle_actions();
@@ -481,7 +505,7 @@ impl LauncherView {
     }
 
     fn enter_command(&mut self, _: &EnterCommand, _: &mut Window, cx: &mut Context<Self>) {
-        if self.form.is_some() {
+        if self.form.is_some() || self.is_compact() {
             return;
         }
         let effect = self.session.tab();
@@ -761,12 +785,16 @@ impl LauncherView {
             }
             _ => None,
         };
-        let primary = self
-            .session
-            .actions()
-            .first()
-            .map(|action| action.title.clone());
-        let has_actions = !self.session.actions().is_empty();
+        let compact = self.is_compact();
+        let primary = if compact {
+            None
+        } else {
+            self.session
+                .actions()
+                .first()
+                .map(|action| action.title.clone())
+        };
+        let has_actions = !compact && !self.session.actions().is_empty();
         div()
             .flex_none()
             .h(px(FOOTER_HEIGHT))
@@ -775,8 +803,9 @@ impl LauncherView {
             .flex()
             .items_center()
             .gap_3()
-            .border_t_1()
-            .border_color(theme::separator())
+            .when(!compact, |footer| {
+                footer.border_t_1().border_color(theme::separator())
+            })
             .text_xs()
             .text_color(theme::muted())
             .child(div().flex_none().text_color(theme::muted()).child(name))
@@ -1042,11 +1071,16 @@ impl Render for LauncherView {
         }
         // The panel fills the surface: the compositor blurs the whole window, so
         // a transparent margin would show as a square blurred band.
-        let body = match &self.form {
-            Some(open) => open.page.clone().into_any_element(),
-            None => self.render_body(cx),
+        let compact = self.is_compact();
+        let body = if compact {
+            None
+        } else {
+            Some(match &self.form {
+                Some(open) => open.page.clone().into_any_element(),
+                None => self.render_body(cx),
+            })
         };
-        let actions = if self.form.is_some() {
+        let actions = if self.form.is_some() || compact {
             None
         } else {
             self.render_actions(cx)
@@ -1068,6 +1102,12 @@ impl Render for LauncherView {
             .on_action(cx.listener(Self::enter_command))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::show_shortcuts))
+            .when(compact, |root| {
+                root.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.emit(LauncherEvent::Dismissed)),
+                )
+            })
             .size_full()
             .pl(px(SHADOW_MARGIN_X))
             .pr(px(SHADOW_MARGIN_X))
@@ -1079,16 +1119,21 @@ impl Render for LauncherView {
                     .relative()
                     .flex()
                     .flex_col()
-                    .size_full()
+                    .w_full()
+                    .when(!compact, gpui::Styled::h_full)
                     .overflow_hidden()
                     .rounded(px(theme.metrics.radius))
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme.panel())
                     .shadow(panel_shadows(&theme))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.render_header(cx))
-                    .child(self.render_progress())
-                    .child(div().flex_1().min_h_0().child(body))
+                    .when_some(body, |panel, body| {
+                        panel
+                            .child(self.render_progress())
+                            .child(div().flex_1().min_h_0().child(body))
+                    })
                     .child(self.render_footer(cx))
                     .children(actions),
             )
