@@ -24,11 +24,11 @@ use askoala_core::{
 };
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    Hsla, ImageSource, ObjectFit, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, actions, div, hsla, img, prelude::*, px, size,
-    uniform_list,
+    AnyElement, App, Bounds, BoxShadow, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, Hsla, ImageSource, ObjectFit, Render, ScrollHandle, ScrollStrategy, SharedString,
+    Subscription, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, hsla, img, point,
+    prelude::*, px, size, uniform_list,
 };
 use tracing::{debug, warn};
 
@@ -40,6 +40,10 @@ pub const APP_ID: &str = "com.lonestack.askoala";
 /// layout jumps (docs/design.md section 5.1).
 const WINDOW_WIDTH: f32 = 720.0;
 const WINDOW_HEIGHT: f32 = 460.0;
+/// Transparent padding around the panel so its drop shadow is never clipped.
+const SHADOW_MARGIN_X: f32 = 32.0;
+const SHADOW_MARGIN_TOP: f32 = 20.0;
+const SHADOW_MARGIN_BOTTOM: f32 = 44.0;
 const HEADER_HEIGHT: f32 = 56.0;
 const FOOTER_HEIGHT: f32 = 36.0;
 const ROW_HEIGHT: f32 = 44.0;
@@ -1065,6 +1069,10 @@ impl Render for LauncherView {
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::show_shortcuts))
             .size_full()
+            .pl(px(SHADOW_MARGIN_X))
+            .pr(px(SHADOW_MARGIN_X))
+            .pt(px(SHADOW_MARGIN_TOP))
+            .pb(px(SHADOW_MARGIN_BOTTOM))
             .text_color(theme::text())
             .child(
                 div()
@@ -1077,6 +1085,7 @@ impl Render for LauncherView {
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme.panel())
+                    .shadow(panel_shadows(&theme))
                     .child(self.render_header(cx))
                     .child(self.render_progress())
                     .child(div().flex_1().min_h_0().child(body))
@@ -1117,6 +1126,40 @@ pub fn init(cx: &mut App) {
 ///
 /// The daemon opens one window per show and destroys it on hide.
 ///
+fn panel_shadows(theme: &theme::Theme) -> Vec<BoxShadow> {
+    if theme.dark {
+        vec![
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.50),
+                offset: point(px(0.0), px(14.0)),
+                blur_radius: px(30.0),
+                spread_radius: px(-2.0),
+            },
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.28),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.18),
+                offset: point(px(0.0), px(14.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-4.0),
+            },
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.10),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    }
+}
+
 /// # Errors
 ///
 /// Returns an error when GPUI cannot create the native window.
@@ -1126,7 +1169,14 @@ pub fn open_launcher_window(
     query: SharedString,
     request: &CommandRequest,
 ) -> anyhow::Result<WindowHandle<LauncherView>> {
-    let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(
+            px(WINDOW_WIDTH + SHADOW_MARGIN_X * 2.0),
+            px(WINDOW_HEIGHT + SHADOW_MARGIN_TOP + SHADOW_MARGIN_BOTTOM),
+        ),
+        cx,
+    );
     let request = request.clone();
     cx.open_window(
         WindowOptions {

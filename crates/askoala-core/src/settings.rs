@@ -118,18 +118,6 @@ pub static SETTINGS: &[Setting] = &[
         Kind::Command("themes"),
     ),
     setting(
-        "appearance.opacity",
-        Section::Appearance,
-        "Background Opacity",
-        "Panel opacity as a percentage (100% is solid). Lower values let windows behind Askoala show through.",
-        Kind::Integer {
-            min: 30,
-            max: 100,
-            scale: 1,
-            unit: "%",
-        },
-    ),
-    setting(
         "clipboard.record",
         Section::Clipboard,
         "Record Clipboard History",
@@ -381,12 +369,6 @@ mod tests {
         let apps = find("clipboard.exclude_apps").unwrap();
         let parsed = apps.parse("a.b, c.d ,,").unwrap();
         assert_eq!(apps.display(Some(&parsed)), "a.b, c.d");
-
-        let opacity = find("appearance.opacity").unwrap();
-        assert_eq!(opacity.display(Some(&Value::Integer(85))), "85 %");
-        assert_eq!(opacity.parse("85"), Ok(Value::Integer(85)));
-        assert!(opacity.parse("20").is_err());
-        assert!(opacity.parse("101").is_err());
 
         let theme = find("appearance.theme").unwrap();
         assert_eq!(

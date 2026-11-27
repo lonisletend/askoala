@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -24,7 +24,6 @@ pub(crate) struct ThemeState {
     paths: AppPaths,
     dir: PathBuf,
     configured: Mutex<String>,
-    opacity: AtomicU8,
     prefers_dark: AtomicBool,
     high_contrast: AtomicBool,
     /// Why the configured theme could not be used.
@@ -37,14 +36,12 @@ impl ThemeState {
     pub(crate) fn new(
         paths: &AppPaths,
         configured: &str,
-        opacity: u8,
         on_change: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         let state = Arc::new(Self {
             dir: paths.config_dir.join("themes"),
             paths: paths.clone(),
             configured: Mutex::new(configured.to_owned()),
-            opacity: AtomicU8::new(opacity.clamp(30, 100)),
             prefers_dark: AtomicBool::new(true),
             high_contrast: AtomicBool::new(false),
             error: Mutex::default(),
@@ -76,8 +73,6 @@ impl ThemeState {
             self.prefers_dark.load(Ordering::Acquire),
             &self.dir,
         );
-        let opacity = f32::from(self.opacity.load(Ordering::Acquire).clamp(30, 100)) / 100.0;
-        resolved = resolved.with_opacity(opacity);
         if self.high_contrast.load(Ordering::Acquire) {
             resolved = resolved.with_high_contrast();
         }
@@ -110,13 +105,6 @@ impl ThemeState {
         if self.configured() != name {
             name.clone_into(&mut Self::lock(&self.configured));
         }
-        self.apply();
-    }
-
-    /// Updates panel opacity (percentage `30..=100`) and redraws.
-    pub(crate) fn set_opacity(&self, opacity: u8) {
-        self.opacity
-            .store(opacity.clamp(30, 100), Ordering::Release);
         self.apply();
     }
 

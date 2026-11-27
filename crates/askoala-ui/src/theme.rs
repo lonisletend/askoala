@@ -63,8 +63,6 @@ pub struct Metrics {
     /// `None` uses the system UI font.
     pub font_family: Option<String>,
     pub caret_width: f32,
-    /// Panel opacity (`0.3` to `1.0`).
-    pub opacity: f32,
     /// Lightness of generated glyph icon tiles.
     pub glyph_lightness: f32,
 }
@@ -109,7 +107,7 @@ impl Theme {
             dark: true,
             colors: Colors {
                 background: rgb(0x1c1c1e),
-                overlay: rgb(0x262629).opacity(0.98),
+                overlay: rgb(0x262629),
                 text: rgb(0xededef),
                 text_secondary: rgb(0x9e9ea4),
                 text_tertiary: rgb(0x6e6e74),
@@ -119,7 +117,7 @@ impl Theme {
                 danger: rgb(0xff6b6b),
                 success: rgb(0x4cc38a),
                 warning: rgb(0xf5a524),
-                border: white(0.10),
+                border: white(0.12),
                 separator: white(0.07),
                 selection: white(0.09),
                 hover: white(0.05),
@@ -137,7 +135,6 @@ impl Theme {
                 font_size: 16.0,
                 font_family: None,
                 caret_width: 1.5,
-                opacity: 0.94,
                 glyph_lightness: 0.42,
             },
         }
@@ -151,7 +148,7 @@ impl Theme {
             dark: false,
             colors: Colors {
                 background: rgb(0xf6f6f7),
-                overlay: rgb(0xffffff).opacity(0.98),
+                overlay: rgb(0xffffff),
                 text: rgb(0x1d1d1f),
                 text_secondary: rgb(0x66666c),
                 text_tertiary: rgb(0x98989e),
@@ -161,7 +158,7 @@ impl Theme {
                 danger: rgb(0xd93a3a),
                 success: rgb(0x1f9d61),
                 warning: rgb(0xb8730c),
-                border: black(0.10),
+                border: black(0.12),
                 separator: black(0.07),
                 selection: black(0.07),
                 hover: black(0.04),
@@ -179,7 +176,6 @@ impl Theme {
                 font_size: 16.0,
                 font_family: None,
                 caret_width: 1.5,
-                opacity: 0.96,
                 glyph_lightness: 0.62,
             },
         }
@@ -209,21 +205,13 @@ impl Theme {
         colors.badge = ink.opacity(0.2);
         colors.badge_text = ink;
         colors.field = ink.opacity(0.08);
-        self.metrics.opacity = 1.0;
         self
     }
 
-    /// Overrides the panel opacity (`0.3` to `1.0`).
+    /// Solid panel background color.
     #[must_use]
-    pub fn with_opacity(mut self, opacity: f32) -> Self {
-        self.metrics.opacity = opacity.clamp(0.3, 1.0);
-        self
-    }
-
-    /// Panel background color with its configured opacity.
-    #[must_use]
-    pub fn panel(&self) -> Hsla {
-        self.colors.background.opacity(self.metrics.opacity)
+    pub const fn panel(&self) -> Hsla {
+        self.colors.background
     }
 }
 
@@ -247,7 +235,6 @@ struct MetricsFile {
     font_size: Option<f32>,
     font_family: Option<String>,
     caret_width: Option<f32>,
-    opacity: Option<f32>,
     glyph_lightness: Option<f32>,
 }
 
@@ -374,7 +361,6 @@ pub fn parse_theme(name: &str, text: &str) -> Result<Theme, String> {
         "caret_width",
         (1.0, 4.0),
     )?;
-    set(metrics.opacity, &mut target.opacity, "opacity", (0.3, 1.0))?;
     set(
         metrics.glyph_lightness,
         &mut target.glyph_lightness,
@@ -509,12 +495,11 @@ pub fn template(base: &Theme) -> String {
         text,
         "\n[metrics]\n# radius = {}\n# row_radius = {}\n# font_size = {}\n\
          # font_family = \"Inter\"\n# caret_width = {}\n\
-         # opacity = {}\n# glyph_lightness = {}\n",
+         # glyph_lightness = {}\n",
         metrics.radius,
         metrics.row_radius,
         metrics.font_size,
         metrics.caret_width,
-        metrics.opacity,
         metrics.glyph_lightness
     );
     text

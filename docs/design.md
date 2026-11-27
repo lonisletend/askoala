@@ -188,9 +188,9 @@ GPUI 0.2.2 在 Linux 上关闭最后一个窗口时停止事件循环。`vendor/
 
 纯 GPUI 无法在 GNOME 上实现背景模糊：GPUI 的 `Blurred` 依赖 KDE
 `org_kde_kwin_blur_manager`，GNOME 48 不提供该协议，也不提供标准背景效果协议；
-GNOME 48 原生 `Shell.BlurEffect` 无法直接做圆角裁切。因此界面不做背景模糊，直接
-使用 GPUI 透明表面绘制圆角半透明面板，透明度通过 `appearance.opacity`（30–100%，
-默认 95%）配置并实时生效；扩展的 `window-style-v1` 仅负责将窗口居中到当前显示器。
+GNOME 48 原生 `Shell.BlurEffect` 无法直接做圆角裁切。因此界面不做背景模糊和半透明，
+使用 GPUI 透明表面绘制不透明圆角面板加多层阴影（四周留出透明阴影边距），保证在
+其他窗口上方有清晰层次感；扩展的 `window-style-v1` 仅负责将窗口居中到当前显示器。
 
 ### 5.3 键盘交互
 
@@ -222,8 +222,7 @@ GNOME 48 原生 `Shell.BlurEffect` 无法直接做圆角裁切。因此界面不
 
 - 内置 Light 与 Dark，风格参考 Raycast：中性灰，选中行只略亮于背景，标题与副标题
   同行，页脚按键用小方块，1.5 px 闪烁光标，12 px 窗口圆角、8 px 行圆角。
-  面板使用圆角半透明背景，不启用合成器模糊；透明度由 `[appearance] opacity`（30–100%，
-  默认 95%）控制，高对比度模式下强制不透明。
+  面板采用不透明圆角背景搭配多层阴影，不启用合成器模糊或半透明。
 - `[appearance] theme = "system" | "light" | "dark" | <名字>`，默认 `system`，跟随
   GNOME 外观（`org.gnome.desktop.interface color-scheme`，`gsettings monitor`
   监听，已打开窗口立即重绘）。GNOME 高对比度在任何主题上叠加：不透明、强轮廓。

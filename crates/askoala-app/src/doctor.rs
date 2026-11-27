@@ -135,7 +135,6 @@ pub(crate) fn run() -> Result<()> {
             .as_ref()
             .is_some_and(|extension| extension.has_capability(capability))
     };
-    println!("appearance.opacity={}%", config.appearance.opacity);
     print_theme(&config, &paths);
     println!("daemon.pid={owner_pid}");
     println!("daemon.supervisor={supervisor}");

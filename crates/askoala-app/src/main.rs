@@ -112,14 +112,9 @@ fn run_daemon() -> Result<ExitCode> {
 
     let (broker, mut events) = CommandBroker::new();
     let redraw = broker.clone();
-    let theme_state = themes::ThemeState::new(
-        &paths,
-        &config.appearance.theme,
-        config.appearance.opacity,
-        move || {
-            redraw.notify(DaemonEvent::ThemeChanged);
-        },
-    );
+    let theme_state = themes::ThemeState::new(&paths, &config.appearance.theme, move || {
+        redraw.notify(DaemonEvent::ThemeChanged);
+    });
     let changed = broker.clone();
     let catalog = Arc::new(Catalog::new(
         &paths,
@@ -325,7 +320,6 @@ impl Daemon {
             options.restore_query = Duration::from_secs(config.window.restore_query_seconds);
             options.config_invalid = error.is_some();
             state.themes.set_configured(&config.appearance.theme);
-            state.themes.set_opacity(config.appearance.opacity);
             state
                 .catalog
                 .clip_stack()
