@@ -11,6 +11,7 @@ publish = false
 askoala-core = { path = "../askoala-core" }
 notify = { version = "=8.2.2", default-features = false }
 nucleo-matcher = "=0.3.1"
+pinyin = "=0.11.0"
 rusqlite.workspace = true
 tracing.workspace = true
 

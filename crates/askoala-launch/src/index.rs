@@ -6,6 +6,7 @@ use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
+use pinyin::ToPinyinMulti;
 
 /// What selecting an entry does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,8 +40,13 @@ const NAME_WEIGHT: u32 = 2;
 const FRECENCY_WEIGHT: f64 = 60.0;
 const MAX_RESULTS: usize = 200;
 
+/// Maximum polyphonic pinyin combinations kept per entry name.
+const MAX_PINYIN_VARIANTS: usize = 8;
+
 pub struct Index {
     entries: Vec<Entry>,
+    /// Precomputed pinyin forms (spaced, compact, initials) for each entry's name.
+    name_pinyin: Vec<Vec<String>>,
 }
 
 impl Index {
@@ -52,7 +58,14 @@ impl Index {
                 .cmp(&b.name.to_lowercase())
                 .then(a.key.cmp(&b.key))
         });
-        Self { entries }
+        let name_pinyin = entries
+            .iter()
+            .map(|entry| pinyin_forms(&entry.name))
+            .collect();
+        Self {
+            entries,
+            name_pinyin,
+        }
     }
 
     #[must_use]
@@ -123,7 +136,14 @@ impl Index {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                let by_name = score(&entry.name).map(|points| points * NAME_WEIGHT);
+                let by_name = score(&entry.name)
+                    .max(
+                        self.name_pinyin[index]
+                            .iter()
+                            .filter_map(|pinyin| score(pinyin))
+                            .max(),
+                    )
+                    .map(|points| points * NAME_WEIGHT);
                 let by_term = entry.terms.iter().filter_map(|term| score(term)).max();
                 let best = by_name.max(by_term)?;
                 Some((f64::from(best) + boost(entry) * FRECENCY_WEIGHT, index))
@@ -136,6 +156,78 @@ impl Index {
             .map(|(score, index)| (score, &self.entries[index]))
             .collect()
     }
+}
+
+/// Generates spaced full pinyin, compact full pinyin, and initials for names
+/// containing Chinese characters. Returns an empty vec for non-Chinese names.
+fn pinyin_forms(name: &str) -> Vec<String> {
+    let mut has_han = false;
+    // Each token is either a list of distinct syllable readings for one Han
+    // character, or a literal non-Han character run.
+    let mut tokens: Vec<Vec<String>> = Vec::new();
+    let mut literal = String::new();
+
+    for ch in name.chars() {
+        if let Some(multi) = ch.to_pinyin_multi() {
+            has_han = true;
+            if !literal.is_empty() {
+                tokens.push(vec![std::mem::take(&mut literal)]);
+            }
+            let mut readings: Vec<String> = Vec::new();
+            for reading in multi {
+                let plain = reading.plain();
+                if !readings.iter().any(|existing| existing == plain) {
+                    readings.push(plain.to_owned());
+                }
+            }
+            if !readings.is_empty() {
+                tokens.push(readings);
+            }
+        } else if ch.is_whitespace() {
+            if !literal.is_empty() {
+                tokens.push(vec![std::mem::take(&mut literal)]);
+            }
+        } else {
+            literal.push(ch);
+        }
+    }
+    if !literal.is_empty() {
+        tokens.push(vec![literal]);
+    }
+    if !has_han {
+        return Vec::new();
+    }
+
+    // Expand polyphonic readings up to MAX_PINYIN_VARIANTS combinations.
+    let mut sequences: Vec<Vec<&str>> = vec![Vec::with_capacity(tokens.len())];
+    for choices in &tokens {
+        let mut next = Vec::new();
+        'expand: for seq in &sequences {
+            for choice in choices {
+                let mut combined = seq.clone();
+                combined.push(choice.as_str());
+                next.push(combined);
+                if next.len() >= MAX_PINYIN_VARIANTS {
+                    break 'expand;
+                }
+            }
+        }
+        sequences = next;
+    }
+
+    let mut forms = Vec::new();
+    let mut push_unique = |form: String| {
+        if !form.is_empty() && !forms.contains(&form) {
+            forms.push(form);
+        }
+    };
+    for seq in &sequences {
+        push_unique(seq.join(" "));
+        push_unique(seq.concat());
+        let initials: String = seq.iter().filter_map(|part| part.chars().next()).collect();
+        push_unique(initials);
+    }
+    forms
 }
 
 #[cfg(test)]
@@ -198,6 +290,38 @@ mod tests {
             ["文本编辑器"]
         );
         assert!(index.search("zzzz", &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn matches_chinese_names_by_pinyin_and_initials() {
+        let index = Index::new(vec![
+            app("终端", &["ptyxis"]),
+            app("计算器", &["calculator"]),
+            app("音乐", &["music"]),
+            app("GNOME 设置", &["settings"]),
+        ]);
+        assert_eq!(
+            names(&index.search("zhongduan", &HashMap::new()))[0],
+            "终端"
+        );
+        assert_eq!(names(&index.search("zd", &HashMap::new()))[0], "终端");
+        assert_eq!(
+            names(&index.search("jisuanqi", &HashMap::new()))[0],
+            "计算器"
+        );
+        assert_eq!(names(&index.search("jsq", &HashMap::new()))[0], "计算器");
+        // Polyphonic character: 乐 -> yue / le.
+        assert_eq!(names(&index.search("yinyue", &HashMap::new()))[0], "音乐");
+        assert_eq!(names(&index.search("yy", &HashMap::new()))[0], "音乐");
+        // Mixed English + Chinese.
+        assert_eq!(
+            names(&index.search("shezhi", &HashMap::new()))[0],
+            "GNOME 设置"
+        );
+        assert_eq!(
+            names(&index.search("gnomesz", &HashMap::new()))[0],
+            "GNOME 设置"
+        );
     }
 
     #[test]
