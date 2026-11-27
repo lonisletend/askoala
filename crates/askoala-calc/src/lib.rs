@@ -165,7 +165,13 @@ mod tests {
         assert_eq!(ans("10 km to m"), "10000 m");
         assert_eq!(ans("100 c to f"), "212 °F");
         assert_eq!(ans("32°F to °C"), "0 °C");
+        assert_eq!(ans("1 gb to mb"), "1024 MB");
         assert_eq!(ans("1 gib to mib"), "1024 MiB");
+        assert_eq!(ans("1 平方米转平方毫米"), "1000000 mm²");
+        assert_eq!(ans("1 m2 to cm2"), "10000 cm²");
+        assert_eq!(ans("1 立方米转立方厘米"), "1000000 cm³");
+        assert_eq!(ans("1 立方米转立方毫米"), "1000000000 mm³");
+        assert_eq!(ans("1 m3 to l"), "1000 L");
         assert_eq!(ans("2 kg to 斤"), "4 斤");
         assert_eq!(ans("10公里转米"), "10000 m");
         assert_eq!(ans("(1 + 1) h to min"), "120 min");

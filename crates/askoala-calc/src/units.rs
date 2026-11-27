@@ -172,6 +172,7 @@ enum Unit {
     // Length (base: meter)
     Mm,
     Cm,
+    Dm,
     M,
     Km,
     Inch,
@@ -221,13 +222,18 @@ enum Unit {
     // Area (base: m²)
     Mm2,
     Cm2,
+    Dm2,
     M2,
     Km2,
     Hectare,
     Acre,
+    SqIn,
     SqFt,
     Mu,
     // Volume (base: liter)
+    Mm3,
+    Cm3,
+    Dm3,
     Ml,
     Liter,
     Gallon,
@@ -235,7 +241,10 @@ enum Unit {
     Pint,
     Cup,
     FlOz,
+    CuIn,
+    CuFt,
     M3,
+    Km3,
     // Angle (base: radian)
     Degree,
     Radian,
@@ -246,6 +255,7 @@ impl Unit {
         match self {
             Self::Mm
             | Self::Cm
+            | Self::Dm
             | Self::M
             | Self::Km
             | Self::Inch
@@ -280,20 +290,28 @@ impl Unit {
             Self::Mps | Self::Kph | Self::Mph | Self::Knot => Category::Speed,
             Self::Mm2
             | Self::Cm2
+            | Self::Dm2
             | Self::M2
             | Self::Km2
             | Self::Hectare
             | Self::Acre
+            | Self::SqIn
             | Self::SqFt
             | Self::Mu => Category::Area,
-            Self::Ml
+            Self::Mm3
+            | Self::Cm3
+            | Self::Dm3
+            | Self::Ml
             | Self::Liter
             | Self::Gallon
             | Self::Quart
             | Self::Pint
             | Self::Cup
             | Self::FlOz
-            | Self::M3 => Category::Volume,
+            | Self::CuIn
+            | Self::CuFt
+            | Self::M3
+            | Self::Km3 => Category::Volume,
             Self::Degree | Self::Radian => Category::Angle,
         }
     }
@@ -302,6 +320,7 @@ impl Unit {
         match self {
             Self::Mm => "mm",
             Self::Cm => "cm",
+            Self::Dm => "dm",
             Self::M => "m",
             Self::Km => "km",
             Self::Inch => "in",
@@ -345,12 +364,17 @@ impl Unit {
             Self::Knot => "kn",
             Self::Mm2 => "mm²",
             Self::Cm2 => "cm²",
+            Self::Dm2 => "dm²",
             Self::M2 => "m²",
             Self::Km2 => "km²",
             Self::Hectare => "ha",
             Self::Acre => "acre",
+            Self::SqIn => "in²",
             Self::SqFt => "ft²",
             Self::Mu => "亩",
+            Self::Mm3 => "mm³",
+            Self::Cm3 => "cm³",
+            Self::Dm3 => "dm³",
             Self::Ml => "mL",
             Self::Liter => "L",
             Self::Gallon => "gal",
@@ -358,7 +382,10 @@ impl Unit {
             Self::Pint => "pt",
             Self::Cup => "cup",
             Self::FlOz => "fl oz",
+            Self::CuIn => "in³",
+            Self::CuFt => "ft³",
             Self::M3 => "m³",
+            Self::Km3 => "km³",
             Self::Degree => "°",
             Self::Radian => "rad",
         }
@@ -374,6 +401,7 @@ impl Unit {
             // Length -> meters
             Self::Mm => 1e-3,
             Self::Cm => 1e-2,
+            Self::Dm => 0.1,
             Self::M => 1.0,
             Self::Km => 1e3,
             Self::Inch => 0.0254,
@@ -389,19 +417,14 @@ impl Unit {
             Self::Ounce => 28.349_523_125,
             Self::Pound => 453.592_37,
             Self::Jin => 500.0,
-            // Data -> bytes
+            // Data -> bytes (1024-based, matching OS & Raycast conventions)
             Self::Bit => 0.125,
             Self::Byte => 1.0,
-            Self::Kb => 1e3,
-            Self::Mb => 1e6,
-            Self::Gb => 1e9,
-            Self::Tb => 1e12,
-            Self::Pb => 1e15,
-            Self::Kib => 1024.0,
-            Self::Mib => 1_048_576.0,
-            Self::Gib => 1_073_741_824.0,
-            Self::Tib => 1_099_511_627_776.0,
-            Self::Pib => 1_125_899_906_842_624.0,
+            Self::Kb | Self::Kib => 1024.0,
+            Self::Mb | Self::Mib => 1_048_576.0,
+            Self::Gb | Self::Gib => 1_073_741_824.0,
+            Self::Tb | Self::Tib => 1_099_511_627_776.0,
+            Self::Pb | Self::Pib => 1_125_899_906_842_624.0,
             // Time -> seconds
             Self::Ms => 1e-3,
             Self::Sec => 1.0,
@@ -419,21 +442,27 @@ impl Unit {
             // Area -> m²
             Self::Mm2 => 1e-6,
             Self::Cm2 => 1e-4,
+            Self::Dm2 => 1e-2,
             Self::M2 => 1.0,
             Self::Km2 => 1e6,
             Self::Hectare => 1e4,
             Self::Acre => 4_046.856_422_4,
+            Self::SqIn => 0.000_645_16,
             Self::SqFt => 0.092_903_04,
             Self::Mu => 2000.0 / 3.0,
-            // Volume -> liters
-            Self::Ml => 1e-3,
-            Self::Liter => 1.0,
+            // Volume -> liters (1 dm³ = 1 L, 1 m³ = 1000 L)
+            Self::Mm3 => 1e-6,
+            Self::Cm3 | Self::Ml => 1e-3,
+            Self::Dm3 | Self::Liter => 1.0,
             Self::Gallon => 3.785_411_784,
             Self::Quart => 0.946_352_946,
             Self::Pint => 0.473_176_473,
             Self::Cup => 0.236_588_236_5,
             Self::FlOz => 0.029_573_529_562_5,
+            Self::CuIn => 0.016_387_064,
+            Self::CuFt => 28.316_846_592,
             Self::M3 => 1e3,
+            Self::Km3 => 1e12,
             // Angle -> radians
             Self::Degree => std::f64::consts::PI / 180.0,
             Self::Radian => 1.0,
@@ -469,6 +498,7 @@ fn parse_unit(text: &str) -> Option<Unit> {
         // Length
         "mm" | "millimeter" | "millimeters" | "毫米" => Some(Unit::Mm),
         "cm" | "centimeter" | "centimeters" | "厘米" => Some(Unit::Cm),
+        "dm" | "decimeter" | "decimeters" | "分米" => Some(Unit::Dm),
         "m" | "meter" | "meters" | "metre" | "metres" | "米" => Some(Unit::M),
         "km" | "kilometer" | "kilometers" | "kilometre" | "公里" | "千米" => Some(Unit::Km),
         "in" | "inch" | "inches" | "英寸" => Some(Unit::Inch),
@@ -516,15 +546,20 @@ fn parse_unit(text: &str) -> Option<Unit> {
         "mph" => Some(Unit::Mph),
         "kn" | "knot" | "knots" | "节" => Some(Unit::Knot),
         // Area
-        "mm2" | "mm²" => Some(Unit::Mm2),
-        "cm2" | "cm²" => Some(Unit::Cm2),
+        "mm2" | "mm²" | "sqmm" | "平方毫米" => Some(Unit::Mm2),
+        "cm2" | "cm²" | "sqcm" | "平方厘米" => Some(Unit::Cm2),
+        "dm2" | "dm²" | "sqdm" | "平方分米" => Some(Unit::Dm2),
         "m2" | "m²" | "sqm" | "平方米" | "平米" => Some(Unit::M2),
-        "km2" | "km²" | "平方公里" | "平方千米" => Some(Unit::Km2),
+        "km2" | "km²" | "sqkm" | "平方公里" | "平方千米" => Some(Unit::Km2),
         "ha" | "hectare" | "hectares" | "公顷" => Some(Unit::Hectare),
         "acre" | "acres" | "英亩" => Some(Unit::Acre),
-        "sqft" | "ft2" | "ft²" => Some(Unit::SqFt),
+        "sqin" | "in2" | "in²" | "平方英寸" => Some(Unit::SqIn),
+        "sqft" | "ft2" | "ft²" | "平方英尺" => Some(Unit::SqFt),
         "mu" | "亩" => Some(Unit::Mu),
         // Volume
+        "mm3" | "mm³" | "立方毫米" => Some(Unit::Mm3),
+        "cm3" | "cm³" | "cc" | "立方厘米" => Some(Unit::Cm3),
+        "dm3" | "dm³" | "立方分米" => Some(Unit::Dm3),
         "ml" | "milliliter" | "milliliters" | "毫升" => Some(Unit::Ml),
         "l" | "liter" | "liters" | "litre" | "litres" | "升" => Some(Unit::Liter),
         "gal" | "gallon" | "gallons" | "加仑" => Some(Unit::Gallon),
@@ -532,7 +567,10 @@ fn parse_unit(text: &str) -> Option<Unit> {
         "pt" | "pint" | "pints" => Some(Unit::Pint),
         "cup" | "cups" => Some(Unit::Cup),
         "floz" | "fl.oz" => Some(Unit::FlOz),
-        "m3" | "m³" | "立方米" => Some(Unit::M3),
+        "in3" | "in³" | "cuin" | "立方英寸" => Some(Unit::CuIn),
+        "ft3" | "ft³" | "cuft" | "立方英尺" => Some(Unit::CuFt),
+        "m3" | "m³" | "立方米" | "方" => Some(Unit::M3),
+        "km3" | "km³" | "立方千米" | "立方公里" => Some(Unit::Km3),
         // Angle
         "deg" | "°" | "degree" | "degrees" | "度" => Some(Unit::Degree),
         "rad" | "radian" | "radians" | "弧度" => Some(Unit::Radian),
