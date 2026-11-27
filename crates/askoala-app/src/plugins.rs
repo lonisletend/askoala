@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
+use askoala_calc::Calculator;
 use askoala_clip_stack::{ClipConfig, ClipStack, Limits, Paster};
 use askoala_core::{
     AppConfig, AppPaths, ClipboardConfig, PluginsConfig,
@@ -83,6 +84,7 @@ impl Catalog {
                 commands.clone(),
             )
             .with_activator(platform.activator)
+            .with_source(Arc::new(Calculator))
             .with_source(quicklinks),
         );
         for status in host.statuses() {
