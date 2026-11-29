@@ -17,14 +17,15 @@ use std::{
 use anyhow::{Context as _, Result};
 use askoala_clip_stack::{ClipStack, Paster};
 use askoala_core::{
-    AppConfig, AppPaths, CommandRequest, Database, WindowStep, plan_window, provider::ProviderSet,
+    AppConfig, AppPaths, CommandRequest, Database, WindowAction, WindowStep, plan_window,
+    provider::ProviderSet,
 };
 use askoala_launch::AppActivator;
 use askoala_platform_linux::{
     APP_LAUNCH_CAPABILITY, CLIPBOARD_CAPABILITY, ClipboardPayload, ClipboardWatch,
     GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, PASTE_CAPABILITY,
-    SELECTION_CAPABILITY, SUPERVISOR_ENV, URI_OPEN_CAPABILITY, WINDOW_POSITION_CAPABILITY,
-    WINDOW_STYLE_CAPABILITY, watch_extension,
+    SELECTION_CAPABILITY, SUPERVISOR_ENV, URI_OPEN_CAPABILITY, WINDOW_FOCUS_CAPABILITY,
+    WINDOW_POSITION_CAPABILITY, WINDOW_STYLE_CAPABILITY, watch_extension,
 };
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
@@ -310,7 +311,20 @@ impl Daemon {
             return;
         }
         let handle = daemon.borrow().window.as_ref().map(|window| window.handle);
-        let step = plan_window(command.request.action, handle.is_some());
+        let mut step = plan_window(command.request.action, handle.is_some());
+        // If a form is open in the background (user switched away to copy text),
+        // pressing the toggle shortcut brings the form back instead of closing it.
+        if step == WindowStep::Close
+            && command.request.action == WindowAction::Toggle
+            && let Some(window_handle) = handle
+            && window_handle
+                .update(cx, |view, window, _| {
+                    view.has_open_form() && !window.is_window_active()
+                })
+                .unwrap_or(false)
+        {
+            step = WindowStep::Refocus;
+        }
         if command.request.use_selection && matches!(step, WindowStep::Open | WindowStep::Refocus) {
             Self::apply_selection(daemon, &mut command.request);
             // Only read selection once even if Refocus retries into Open.
@@ -340,6 +354,11 @@ impl Daemon {
                     })
                 });
                 if let Some(Ok(())) = updated {
+                    if let Ok(extension) = GnomeExtension::connect()
+                        && extension.has_capability(WINDOW_FOCUS_CAPABILITY)
+                    {
+                        let _ = extension.focus_window(APP_ID);
+                    }
                     CommandResponse::accepted("visible")
                 } else {
                     // The window vanished underneath us; forget it and retry.

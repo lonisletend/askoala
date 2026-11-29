@@ -169,7 +169,10 @@ impl LauncherView {
                     view.was_active = true;
                 } else if view.was_active {
                     view.was_active = false;
-                    if view.running_actions > 0 {
+                    if view.form.is_some() {
+                        // Keep the window open while a form is shown so users
+                        // can switch away to copy URLs, API keys, etc.
+                    } else if view.running_actions > 0 {
                         view.focus_lost_during_action = true;
                     } else {
                         cx.emit(LauncherEvent::FocusLost);
@@ -238,8 +241,17 @@ impl LauncherView {
         self.input.read(cx).text()
     }
 
+    /// True while a plugin or settings form page is open.
+    #[must_use]
+    pub fn has_open_form(&self) -> bool {
+        self.form.is_some()
+    }
+
     /// Applies a CLI request to an existing window.
     pub fn apply_request(&mut self, request: &CommandRequest, cx: &mut Context<Self>) {
+        if self.form.is_some() && request.plugin.is_none() && request.query.is_none() {
+            return;
+        }
         let effect = self
             .session
             .apply_request(request.plugin.as_deref(), request.query.as_deref());
@@ -279,7 +291,11 @@ impl LauncherView {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &App) {
-        self.input.read(cx).focus(window);
+        if let Some(open) = &self.form {
+            open.page.read(cx).focus_if_unfocused(window, cx);
+        } else {
+            self.input.read(cx).focus(window);
+        }
     }
 
     fn perform(&mut self, effect: Effect, cx: &mut Context<Self>) {
@@ -802,7 +818,13 @@ impl LauncherView {
                 .border_color(theme::separator())
                 .text_xs()
                 .text_color(theme::muted())
-                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(theme::tertiary())
+                        .child("Stays open while switching windows"),
+                )
                 .child(hint(&submit, &["↵"]))
                 .child(hint("Next Field", &["Tab"]))
                 .child(hint("Back", &["Esc"]));

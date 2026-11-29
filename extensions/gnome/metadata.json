@@ -4,5 +4,5 @@
   "description": "Window and focus integration for Askoala on GNOME Wayland",
   "shell-version": ["48"],
   "session-modes": ["user", "unlock-dialog"],
-  "version": 18
+  "version": 19
 }

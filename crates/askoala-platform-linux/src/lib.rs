@@ -48,6 +48,8 @@ pub const PASTE_CAPABILITY: &str = "paste-v1";
 pub const URI_OPEN_CAPABILITY: &str = "uri-open-v1";
 /// `GetSelection`: read the active primary selection with clipboard fallback.
 pub const SELECTION_CAPABILITY: &str = "selection-v1";
+/// `FocusWindow`: raise and focus an existing Askoala window on Wayland.
+pub const WINDOW_FOCUS_CAPABILITY: &str = "window-focus-v1";
 /// Environment variable the extension sets on the daemon it supervises.
 pub const SUPERVISOR_ENV: &str = "ASKOALA_SUPERVISOR";
 pub const GNOME_SUPERVISOR: &str = "gnome-shell";
@@ -191,6 +193,15 @@ impl GnomeExtension {
     /// Returns an error when the extension call fails.
     pub fn set_window_position(&self, percent: u32) -> Result<bool, PlatformError> {
         self.call("SetWindowPosition", &(percent,))
+    }
+
+    /// Raises and focuses an existing window identified by `app_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn focus_window(&self, app_id: &str) -> Result<bool, PlatformError> {
+        self.call("FocusWindow", &(app_id,))
     }
 
     /// Focuses a running application or launches it; with `new_window`, asks

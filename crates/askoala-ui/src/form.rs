@@ -192,6 +192,14 @@ impl FormPage {
         }
     }
 
+    /// Keeps the currently focused form control intact, falling back to
+    /// [`Self::focus`] when no control has focus.
+    pub fn focus_if_unfocused(&self, window: &mut Window, cx: &App) {
+        if self.focused_index(window, cx).is_none() {
+            self.focus(window, cx);
+        }
+    }
+
     /// Shows the provider's errors; focus moves on the launcher's next frame.
     pub fn show_errors(&mut self, errors: BTreeMap<String, String>, cx: &mut Context<Self>) {
         self.submitting = false;

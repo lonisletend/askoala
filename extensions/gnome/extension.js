@@ -24,6 +24,7 @@ const CAPABILITIES = [
     'paste-v1',
     'uri-open-v1',
     'selection-v1',
+    'window-focus-v1',
 ];
 
 // Password managers (KeePassXC, KDE) mark secrets with this target.
@@ -80,6 +81,10 @@ const INTERFACE_XML = `
     </method>
     <method name="SetWindowPosition">
       <arg name="percent" type="u" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
+    <method name="FocusWindow">
+      <arg name="app_id" type="s" direction="in"/>
       <arg name="success" type="b" direction="out"/>
     </method>
     <method name="WatchClipboard">
@@ -304,6 +309,16 @@ export default class AskoalaExtension extends Extension {
             if (metaWindow)
                 this._centerWindow(metaWindow);
         }
+        return true;
+    }
+
+    FocusWindow(appId) {
+        if (Main.sessionMode.isLocked)
+            return false;
+        const metaWindow = this._findWindow(appId);
+        if (!metaWindow)
+            return false;
+        metaWindow.activate(global.display.get_current_time_roundtrip());
         return true;
     }
 
