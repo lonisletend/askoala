@@ -48,12 +48,14 @@ pub enum ActionOutcome {
     ClearArguments,
 }
 
-/// Result of submitting a form. Errors by field id (`""` for the form)
-/// keep it open; otherwise it closes and `outcome` applies.
+/// Result of submitting a form. Errors by field id (`""` for the form) or an
+/// inline `notice` keep it open; otherwise it closes and `outcome` applies.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FormOutcome {
     pub outcome: ActionOutcome,
     pub errors: BTreeMap<String, String>,
+    /// Inline success/info banner shown inside the form while keeping it open.
+    pub notice: Option<String>,
 }
 
 impl FormOutcome {
@@ -62,6 +64,7 @@ impl FormOutcome {
         Self {
             outcome,
             errors: BTreeMap::new(),
+            notice: None,
         }
     }
 
@@ -71,6 +74,17 @@ impl FormOutcome {
         Self {
             outcome: ActionOutcome::KeepOpen,
             errors: BTreeMap::from([(field.into(), message.into())]),
+            notice: None,
+        }
+    }
+
+    /// Keeps the form open and displays an inline success notice at the top.
+    #[must_use]
+    pub fn notice(message: impl Into<String>) -> Self {
+        Self {
+            outcome: ActionOutcome::KeepOpen,
+            errors: BTreeMap::new(),
+            notice: Some(message.into()),
         }
     }
 }

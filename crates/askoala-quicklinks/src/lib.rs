@@ -244,6 +244,7 @@ impl QuickLinks {
                 "Create".to_owned()
             },
             destructive: false,
+            ..Form::default()
         }
     }
 
@@ -255,6 +256,7 @@ impl QuickLinks {
             fields: Vec::new(),
             submit_title: "Delete".to_owned(),
             destructive: true,
+            ..Form::default()
         }
     }
 

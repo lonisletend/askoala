@@ -308,6 +308,7 @@ impl PluginManager {
             Err(errors) => FormOutcome {
                 outcome: ActionOutcome::KeepOpen,
                 errors,
+                notice: None,
             },
         }
     }

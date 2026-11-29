@@ -122,6 +122,7 @@ impl SettingsProvider {
             fields: vec![field],
             submit_title: "Save".to_owned(),
             destructive: false,
+            ..Form::default()
         }
     }
 
@@ -133,6 +134,7 @@ impl SettingsProvider {
             fields: Vec::new(),
             submit_title: "Turn On".to_owned(),
             destructive: true,
+            ..Form::default()
         }
     }
 
@@ -239,6 +241,7 @@ impl SettingsProvider {
             ],
             submit_title: "Save".to_owned(),
             destructive: false,
+            ..Form::default()
         };
         ListItem {
             id: format!("{FORM_PREFIX}{HOTKEY_ID}"),
@@ -307,6 +310,7 @@ impl SettingsProvider {
             ],
             submit_title: "Save".to_owned(),
             destructive: false,
+            ..Form::default()
         };
         ListItem {
             id: format!("{FORM_PREFIX}{TRANSLATE_HOTKEY_ID}"),

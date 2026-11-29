@@ -1,6 +1,7 @@
-//! Forms for adding/editing named AI provider profiles (with test-before-save),
-//! selecting the mandatory plugin-level default profile, and choosing a
-//! command-level profile override strictly from plugin-configured profiles.
+//! Forms for adding/editing named AI provider profiles (with dedicated Test and
+//! Save buttons), selecting the mandatory plugin-level default profile, and
+//! choosing a command-level profile override strictly from plugin-configured
+//! profiles.
 
 use std::collections::BTreeMap;
 
@@ -12,13 +13,15 @@ use askoala_core::{
 use crate::{
     client,
     config::{
-        ConfigStore, DEFAULT_TIMEOUT_SECS, Protocol, ProviderProfile, ResolvedConfig,
+        AiConfigFile, ConfigStore, DEFAULT_TIMEOUT_SECS, Protocol, ProviderProfile, ResolvedConfig,
         is_local_gateway, validate_gateway_url,
     },
 };
 
 pub const FORM_PROFILE_ADD: &str = "ai:profile:add";
 pub const FORM_PROFILE_EDIT_PREFIX: &str = "ai:profile:edit:";
+pub const FORM_PROFILE_TEST_ADD: &str = "ai:profile:test:new";
+pub const FORM_PROFILE_TEST_EDIT_PREFIX: &str = "ai:profile:test:";
 pub const FORM_SELECT_DEFAULT: &str = "ai:default-profile";
 pub const FORM_COMMAND_PREFIX: &str = "ai:command:";
 const INHERIT_VALUE: &str = "__inherit__";
@@ -39,7 +42,7 @@ fn protocol_options() -> Vec<SelectOption> {
         .collect()
 }
 
-fn profile_options(store: &ConfigStore, include_inherit: bool) -> (Vec<SelectOption>, String) {
+fn profile_options(store: &ConfigStore, include_inherit: bool) -> Vec<SelectOption> {
     let file = store.load().unwrap_or_default();
     let default_name = file
         .default_profile()
@@ -57,7 +60,7 @@ fn profile_options(store: &ConfigStore, include_inherit: bool) -> (Vec<SelectOpt
             title: format!("{} ({})", profile.name, profile.model),
         });
     }
-    (options, default_name.to_owned())
+    options
 }
 
 /// Form for adding a new named AI provider profile.
@@ -82,17 +85,17 @@ fn profile_form(store: &ConfigStore, edit_id: Option<&str>) -> Form {
     let has_secret = edit_id
         .and_then(|id| store.get_profile_api_key(id).ok().flatten())
         .is_some();
-    let (id, title, submit_title) = if let Some(profile) = existing {
+    let (id, test_id, title) = if let Some(profile) = existing {
         (
             format!("{FORM_PROFILE_EDIT_PREFIX}{}", profile.id),
+            format!("{FORM_PROFILE_TEST_EDIT_PREFIX}{}", profile.id),
             format!("Edit Provider · {}", profile.name),
-            "Test & Save".to_owned(),
         )
     } else {
         (
             FORM_PROFILE_ADD.to_owned(),
+            FORM_PROFILE_TEST_ADD.to_owned(),
             "Add AI Provider Profile".to_owned(),
-            "Test & Save".to_owned(),
         )
     };
 
@@ -100,8 +103,8 @@ fn profile_form(store: &ConfigStore, edit_id: Option<&str>) -> Form {
         id,
         title,
         description: Some(
-            "Maintain reusable named provider profiles here. When “Test connection before saving” \
-             is checked, Askoala verifies the endpoint before saving; uncheck it to save offline."
+            "Configure a reusable named AI provider. Click Test to verify connectivity before \
+             saving, then click Save."
                 .to_owned(),
         ),
         fields: vec![
@@ -162,16 +165,11 @@ fn profile_form(store: &ConfigStore, edit_id: Option<&str>) -> Form {
             )
             .placeholder("60")
             .info("5–300 seconds."),
-            FormField {
-                id: "test_before_save".to_owned(),
-                label: "Test before save".to_owned(),
-                kind: FieldKind::Checkbox { value: true },
-                required: false,
-                info: Some("Verify connectivity & model before saving this profile.".to_owned()),
-            },
         ],
-        submit_title,
+        submit_title: "Save".to_owned(),
         destructive: false,
+        secondary_title: Some("Test".to_owned()),
+        secondary_id: Some(test_id),
     }
 }
 
@@ -179,7 +177,7 @@ fn profile_form(store: &ConfigStore, edit_id: Option<&str>) -> Form {
 #[must_use]
 pub fn default_profile_form(store: &ConfigStore) -> Form {
     let file = store.load().unwrap_or_default();
-    let (options, _) = profile_options(store, false);
+    let options = profile_options(store, false);
     let current = file
         .default_profile()
         .map(|p| p.id.clone())
@@ -204,6 +202,7 @@ pub fn default_profile_form(store: &ConfigStore) -> Form {
         }],
         submit_title: "Set Default".to_owned(),
         destructive: false,
+        ..Form::default()
     }
 }
 
@@ -213,7 +212,7 @@ pub fn default_profile_form(store: &ConfigStore) -> Form {
 pub fn command_override_form(store: &ConfigStore, command: &str, command_title: &str) -> Form {
     let file = store.load().unwrap_or_default();
     let current = file.commands.get(command).cloned().unwrap_or_default();
-    let (options, _) = profile_options(store, true);
+    let options = profile_options(store, true);
     let selected = current
         .profile
         .filter(|id| file.find_profile(id).is_some())
@@ -256,6 +255,7 @@ pub fn command_override_form(store: &ConfigStore, command: &str, command_title: 
         ],
         submit_title: "Apply".to_owned(),
         destructive: false,
+        ..Form::default()
     }
 }
 
@@ -267,11 +267,17 @@ pub fn submit_form(
     form_id: &str,
     values: &FormValues,
 ) -> Option<SubmitResult> {
+    if form_id == FORM_PROFILE_TEST_ADD {
+        return Some(test_profile_form(store, None, values));
+    }
+    if let Some(profile_id) = form_id.strip_prefix(FORM_PROFILE_TEST_EDIT_PREFIX) {
+        return Some(test_profile_form(store, Some(profile_id), values));
+    }
     if form_id == FORM_PROFILE_ADD {
-        return Some(submit_profile_form(store, None, values));
+        return Some(save_profile_form(store, None, values));
     }
     if let Some(profile_id) = form_id.strip_prefix(FORM_PROFILE_EDIT_PREFIX) {
-        return Some(submit_profile_form(store, Some(profile_id), values));
+        return Some(save_profile_form(store, Some(profile_id), values));
     }
     if form_id == FORM_SELECT_DEFAULT {
         return Some(submit_default_profile_form(store, values));
@@ -291,22 +297,14 @@ fn field_text(values: &FormValues, key: &str) -> String {
         .to_owned()
 }
 
-fn field_bool(values: &FormValues, key: &str, default: bool) -> bool {
-    match values.get(key) {
-        Some(FieldValue::Bool(value)) => *value,
-        _ => default,
-    }
-}
-
 struct ParsedProfileForm {
     profile: ProviderProfile,
     api_key: Option<String>,
-    test_before_save: bool,
 }
 
 fn parse_profile_form(
     store: &ConfigStore,
-    config: &crate::config::AiConfigFile,
+    config: &AiConfigFile,
     edit_id: Option<&str>,
     values: &FormValues,
 ) -> Result<ParsedProfileForm, BTreeMap<String, String>> {
@@ -396,11 +394,63 @@ fn parse_profile_form(
             timeout_seconds,
         },
         api_key,
-        test_before_save: field_bool(values, "test_before_save", true),
     })
 }
 
-fn submit_profile_form(
+fn test_profile_form(
+    store: &ConfigStore,
+    edit_id: Option<&str>,
+    values: &FormValues,
+) -> SubmitResult {
+    let config = match store.load() {
+        Ok(config) => config,
+        Err(error) => {
+            return SubmitResult {
+                outcome: FormOutcome::error("", error),
+                notice: None,
+            };
+        }
+    };
+    let parsed = match parse_profile_form(store, &config, edit_id, values) {
+        Ok(parsed) => parsed,
+        Err(errors) => {
+            return SubmitResult {
+                outcome: FormOutcome {
+                    outcome: ActionOutcome::KeepOpen,
+                    errors,
+                    notice: None,
+                },
+                notice: None,
+            };
+        }
+    };
+
+    let candidate = ResolvedConfig {
+        profile_id: parsed.profile.id,
+        profile_name: parsed.profile.name,
+        protocol: parsed.profile.protocol,
+        gateway_url: parsed.profile.gateway_url,
+        model: parsed.profile.model.clone(),
+        api_key: parsed.api_key,
+        timeout_seconds: parsed.profile.timeout_seconds,
+        temperature: None,
+        max_tokens: None,
+        overridden: false,
+    };
+    let outcome = match client::test_connection(&candidate) {
+        Ok(reply) if !reply.is_empty() => {
+            FormOutcome::notice(format!("Connected ({}): {reply}", parsed.profile.model))
+        }
+        Ok(_) => FormOutcome::notice(format!("Connected ({})", parsed.profile.model)),
+        Err(error) => FormOutcome::error("", format!("Test failed: {error}")),
+    };
+    SubmitResult {
+        outcome,
+        notice: None,
+    }
+}
+
+fn save_profile_form(
     store: &ConfigStore,
     edit_id: Option<&str>,
     values: &FormValues,
@@ -421,39 +471,12 @@ fn submit_profile_form(
                 outcome: FormOutcome {
                     outcome: ActionOutcome::KeepOpen,
                     errors,
+                    notice: None,
                 },
                 notice: None,
             };
         }
     };
-
-    let mut test_reply = None;
-    if parsed.test_before_save {
-        let candidate = ResolvedConfig {
-            profile_id: parsed.profile.id.clone(),
-            profile_name: parsed.profile.name.clone(),
-            protocol: parsed.profile.protocol,
-            gateway_url: parsed.profile.gateway_url.clone(),
-            model: parsed.profile.model.clone(),
-            api_key: parsed.api_key.clone(),
-            timeout_seconds: parsed.profile.timeout_seconds,
-            temperature: None,
-            max_tokens: None,
-            overridden: false,
-        };
-        match client::test_connection(&candidate) {
-            Ok(reply) => test_reply = Some(reply),
-            Err(error) => {
-                return SubmitResult {
-                    outcome: FormOutcome::error(
-                        "",
-                        format!("Test failed: {error} (fix fields or uncheck “Test before save”)"),
-                    ),
-                    notice: None,
-                };
-            }
-        }
-    }
 
     let profile_id = parsed.profile.id.clone();
     let name = parsed.profile.name.clone();
@@ -479,14 +502,9 @@ fn submit_profile_form(
         };
     }
 
-    let notice = match test_reply {
-        Some(reply) if !reply.is_empty() => format!("Tested & saved “{name}”: {reply}"),
-        Some(_) => format!("Tested & saved “{name}”"),
-        None => format!("Saved provider profile “{name}”"),
-    };
     SubmitResult {
         outcome: FormOutcome::done(ActionOutcome::Refresh),
-        notice: Some(notice),
+        notice: Some(format!("Saved provider profile “{name}”")),
     }
 }
 
@@ -576,6 +594,7 @@ fn submit_command_override_form(
             outcome: FormOutcome {
                 outcome: ActionOutcome::KeepOpen,
                 errors,
+                notice: None,
             },
             notice: None,
         };

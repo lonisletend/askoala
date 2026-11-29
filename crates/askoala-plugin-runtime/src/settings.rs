@@ -279,6 +279,7 @@ impl PluginSettings {
             fields,
             submit_title: "Save".to_owned(),
             destructive: false,
+            ..Form::default()
         }
     }
 

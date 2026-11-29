@@ -365,14 +365,14 @@ impl LauncherView {
     fn open_form(&mut self, command: String, form: Form, cx: &mut Context<Self>) {
         // The panel border takes one pixel on each side.
         let page = cx.new(|cx| FormPage::new(form, WINDOW_WIDTH - 2.0, cx));
-        let events = cx.subscribe(&page, |view, page, event: &FormEvent, cx| match event {
+        let events = cx.subscribe(&page, |view, _page, event: &FormEvent, cx| match event {
             FormEvent::Cancel => view.close_form(cx),
-            FormEvent::Submit(values) => {
+            FormEvent::Submit { form_id, values } => {
                 let Some(open) = &view.form else { return };
                 let Some(provider) = view.providers.get(&open.command).cloned() else {
                     return;
                 };
-                let form_id = page.read(cx).id().to_owned();
+                let form_id = form_id.clone();
                 let values = values.clone();
                 let events = view.events.clone();
                 let spawned = thread::Builder::new()
@@ -403,18 +403,23 @@ impl LauncherView {
         }
     }
 
-    /// Errors keep the form open; otherwise it closes and the outcome runs.
+    /// Errors or an inline notice keep the form open; otherwise it closes and
+    /// the outcome runs.
     fn finish_submit(&mut self, outcome: FormOutcome, cx: &mut Context<Self>) {
-        if outcome.errors.is_empty() {
+        if outcome.errors.is_empty() && outcome.notice.is_none() {
             self.close_form(cx);
             self.finish_action(outcome.outcome, cx);
             return;
         }
         self.running_actions = self.running_actions.saturating_sub(1);
+        let has_errors = !outcome.errors.is_empty();
         if let Some(open) = &self.form {
-            open.page
-                .update(cx, |page, cx| page.show_errors(outcome.errors, cx));
-            self.refocus = true;
+            open.page.update(cx, |page, cx| {
+                page.show_feedback(outcome.errors, outcome.notice, cx);
+            });
+            if has_errors {
+                self.refocus = true;
+            }
         }
         cx.notify();
     }

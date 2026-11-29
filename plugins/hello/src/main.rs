@@ -100,6 +100,7 @@ impl Plugin for Hello {
                             ],
                             submit_title: "Save".to_owned(),
                             destructive: false,
+                            ..Form::default()
                         },
                     ),
                 ],

@@ -136,6 +136,12 @@ pub struct Form {
     pub submit_title: String,
     /// Marks the submit button as destructive.
     pub destructive: bool,
+    /// Optional secondary action button shown beside submit (e.g. "Test").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_title: Option<String>,
+    /// Form id passed to `submit` when the secondary button is triggered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

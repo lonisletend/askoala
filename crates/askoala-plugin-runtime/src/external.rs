@@ -376,6 +376,7 @@ impl ExternalPlugin {
                 Err(errors) => FormOutcome {
                     outcome: ActionOutcome::KeepOpen,
                     errors,
+                    notice: None,
                 },
             };
         }
@@ -397,6 +398,7 @@ impl ExternalPlugin {
             Ok(result) => FormOutcome {
                 outcome: outcome(result.outcome),
                 errors: result.errors,
+                notice: None,
             },
             Err(error) => {
                 warn!(plugin = %self.inner.manifest.id, %error, "plugin form failed");

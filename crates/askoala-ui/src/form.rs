@@ -51,7 +51,7 @@ pub fn bind_keys(cx: &mut App) {
 /// What the launcher does with a form.
 #[derive(Clone, Debug)]
 pub enum FormEvent {
-    Submit(FormValues),
+    Submit { form_id: String, values: FormValues },
     Cancel,
 }
 
@@ -69,7 +69,9 @@ pub struct FormPage {
     /// Focus target of the form itself, for forms without fields.
     anchor: FocusHandle,
     errors: BTreeMap<String, String>,
+    notice: Option<String>,
     submitting: bool,
+    submitting_secondary: bool,
     scroll: ScrollHandle,
     /// Width of the page; the launcher window has a fixed size.
     width: f32,
@@ -103,7 +105,7 @@ impl FormPage {
                     subscriptions.push(cx.subscribe(
                         &input,
                         move |page, _, _: &InputChanged, cx| {
-                            if page.errors.remove(&id).is_some() {
+                            if page.errors.remove(&id).is_some() || page.notice.take().is_some() {
                                 cx.notify();
                             }
                         },
@@ -117,7 +119,7 @@ impl FormPage {
                     subscriptions.push(cx.subscribe(
                         &input,
                         move |page, _, _: &InputChanged, cx| {
-                            if page.errors.remove(&id).is_some() {
+                            if page.errors.remove(&id).is_some() || page.notice.take().is_some() {
                                 cx.notify();
                             }
                         },
@@ -140,7 +142,9 @@ impl FormPage {
             handles,
             anchor: cx.focus_handle(),
             errors: BTreeMap::new(),
+            notice: None,
             submitting: false,
+            submitting_secondary: false,
             scroll: ScrollHandle::new(),
             width,
             _subscriptions: subscriptions,
@@ -150,11 +154,6 @@ impl FormPage {
     #[must_use]
     pub fn title(&self) -> &str {
         &self.form.title
-    }
-
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.form.id
     }
 
     #[must_use]
@@ -200,10 +199,18 @@ impl FormPage {
         }
     }
 
-    /// Shows the provider's errors; focus moves on the launcher's next frame.
-    pub fn show_errors(&mut self, errors: BTreeMap<String, String>, cx: &mut Context<Self>) {
+    /// Shows the provider's errors or inline notice; focus updates on the
+    /// launcher's next frame when there are errors.
+    pub fn show_feedback(
+        &mut self,
+        errors: BTreeMap<String, String>,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.submitting = false;
+        self.submitting_secondary = false;
         self.errors = errors;
+        self.notice = notice;
         cx.notify();
     }
 
@@ -251,10 +258,18 @@ impl FormPage {
             .collect()
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.submitting {
             return;
         }
+        let form_id = if secondary {
+            let Some(id) = self.form.secondary_id.clone() else {
+                return;
+            };
+            id
+        } else {
+            self.form.id.clone()
+        };
         let values = self.values(cx);
         let missing: BTreeMap<String, String> = self
             .form
@@ -270,12 +285,15 @@ impl FormPage {
             .map(|field| (field.id.clone(), format!("{} is required", field.label)))
             .collect();
         if !missing.is_empty() {
+            self.notice = None;
             self.set_errors(missing, window, cx);
             return;
         }
         self.submitting = true;
+        self.submitting_secondary = secondary;
         self.errors.clear();
-        cx.emit(FormEvent::Submit(values));
+        self.notice = None;
+        cx.emit(FormEvent::Submit { form_id, values });
         cx.notify();
     }
 
@@ -299,7 +317,7 @@ impl FormPage {
     }
 
     fn submit_form(&mut self, _: &SubmitForm, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit(window, cx);
+        self.submit(false, window, cx);
     }
 
     #[allow(clippy::unused_self, reason = "GPUI action handlers take self")]
@@ -449,13 +467,49 @@ impl FormPage {
         self.width - 2.0 * PADDING_X - LABEL_WIDTH - 16.0
     }
 
+    fn render_secondary_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let title = self.form.secondary_title.as_deref()?;
+        self.form.secondary_id.as_deref()?;
+        let label: SharedString = if self.submitting && self.submitting_secondary {
+            "Testing…".into()
+        } else {
+            title.to_owned().into()
+        };
+        Some(
+            div()
+                .id("form-secondary")
+                .flex_none()
+                .h(px(CONTROL_HEIGHT))
+                .px_4()
+                .flex()
+                .items_center()
+                .rounded(px(theme::active().metrics.row_radius - 2.0))
+                .bg(theme::field())
+                .border_1()
+                .border_color(theme::border())
+                .text_color(if self.submitting {
+                    theme::muted()
+                } else {
+                    theme::text()
+                })
+                .text_sm()
+                .cursor_pointer()
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|page, _, window, cx| page.submit(true, window, cx)),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let color: Hsla = if self.form.destructive {
             theme::danger()
         } else {
             theme::accent()
         };
-        let label: SharedString = if self.submitting {
+        let label: SharedString = if self.submitting && !self.submitting_secondary {
             "Working…".into()
         } else {
             format!("{}  ↵", self.submit_title()).into()
@@ -475,7 +529,7 @@ impl FormPage {
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|page, _, window, cx| page.submit(window, cx)),
+                cx.listener(|page, _, window, cx| page.submit(false, window, cx)),
             )
     }
 }
@@ -495,6 +549,8 @@ impl Render for FormPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focused_index(window, cx);
         let form_error = self.errors.get("").cloned();
+        let form_notice = self.notice.clone();
+        let success_color = theme::active().colors.success;
         let rows: Vec<AnyElement> = (0..self.fields.len())
             .map(|index| {
                 let field = &self.form.fields[index];
@@ -576,6 +632,16 @@ impl Render for FormPage {
                             .pb_1()
                             .child(description)
                     }))
+                    .children(form_notice.map(|notice| {
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(success_color.opacity(0.15))
+                            .text_sm()
+                            .text_color(success_color)
+                            .child(notice)
+                    }))
                     .children(form_error.map(|error| {
                         div()
                             .px_3()
@@ -593,6 +659,8 @@ impl Render for FormPage {
                             .pt_2()
                             .flex()
                             .justify_end()
+                            .gap_2()
+                            .children(self.render_secondary_button(cx))
                             .child(self.render_button(cx)),
                     ),
             )
