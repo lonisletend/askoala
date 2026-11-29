@@ -746,14 +746,14 @@ impl LauncherView {
             .size_full()
             .flex()
             .flex_col()
-            .child(
+            .children((!detail.title.is_empty()).then(|| {
                 div()
                     .flex_none()
                     .px_4()
                     .pt_3()
                     .text_lg()
-                    .child(detail.title.clone()),
-            )
+                    .child(detail.title.clone())
+            }))
             .child(
                 div()
                     .flex_1()

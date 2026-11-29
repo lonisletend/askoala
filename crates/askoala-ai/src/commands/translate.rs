@@ -78,14 +78,6 @@ enum Direction {
 }
 
 impl Direction {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto (ZH ↔ EN)",
-            Self::ToChinese => "→ Chinese",
-            Self::ToEnglish => "→ English",
-        }
-    }
-
     const fn system_prompt(self) -> &'static str {
         match self {
             Self::Auto => TRANSLATE_SYSTEM_AUTO,
@@ -99,7 +91,6 @@ impl Direction {
 struct TranslateState {
     draft: String,
     source_text: String,
-    source_hint: Option<String>,
     direction: Direction,
     result: String,
     streaming: bool,
@@ -127,7 +118,7 @@ impl AiTranslate {
 
     /// Triggers an immediate streaming translation (used when invoked via
     /// `--selection` with highlighted or clipboard text).
-    pub fn trigger_auto_translate(&self, text: &str, origin_label: &str) {
+    pub fn trigger_auto_translate(&self, text: &str, _origin_label: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -138,7 +129,6 @@ impl AiTranslate {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             trimmed.clone_into(&mut state.draft);
-            state.source_hint = Some(origin_label.to_owned());
         }
         if self.store.missing_plugin_reason().is_none() {
             self.start_translation(trimmed.to_owned(), Direction::Auto);
@@ -308,19 +298,6 @@ impl AiTranslate {
             "AI Translate",
         ));
 
-        let mut metadata = vec![("Direction".to_owned(), state.direction.label().to_owned())];
-        if let Some(hint) = &state.source_hint {
-            metadata.push(("Input".to_owned(), hint.clone()));
-        }
-        if let Ok(config) = self.store.resolve(CONFIG_KEY) {
-            metadata.extend(commands::config_metadata(&config, CONFIG_KEY));
-        }
-
-        let title = if state.streaming {
-            "AI Translate · Translating…".to_owned()
-        } else {
-            "AI Translate".to_owned()
-        };
         let status = if state.streaming {
             Status::Loading
         } else {
@@ -328,11 +305,11 @@ impl AiTranslate {
         };
         (
             View::Detail(DetailView {
-                title,
+                title: String::new(),
                 detail: Detail {
                     body,
                     image: None,
-                    metadata,
+                    metadata: Vec::new(),
                 },
                 actions,
                 auto_scroll_bottom: false,
@@ -373,9 +350,6 @@ impl Provider for AiTranslate {
             let mut state = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if query.trim() != state.draft.trim() {
-                state.source_hint = None;
-            }
             query.clone_into(&mut state.draft);
             state.notice.take()
         };

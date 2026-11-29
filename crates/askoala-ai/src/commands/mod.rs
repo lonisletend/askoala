@@ -7,10 +7,7 @@ pub mod translate;
 
 use askoala_core::view::{Action, Detail, Icon, ListItem, ListView, Status, View};
 
-use crate::{
-    config::{ConfigStore, ResolvedConfig},
-    forms,
-};
+use crate::{config::ConfigStore, forms};
 
 pub const ACTION_TEST_CONNECTION: &str = "ai:test-connection";
 
@@ -174,19 +171,4 @@ pub fn settings_actions(
     }
     actions.push(Action::provider(ACTION_TEST_CONNECTION, "Test Connection"));
     actions
-}
-
-/// Formats provider / model / protocol metadata rows for a resolved config.
-#[must_use]
-pub fn config_metadata(config: &ResolvedConfig, command_key: &str) -> Vec<(String, String)> {
-    let source = if config.overridden {
-        format!("{} ({command_key} override)", config.profile_name)
-    } else {
-        format!("{} (default)", config.profile_name)
-    };
-    vec![
-        ("Provider".to_owned(), source),
-        ("Model".to_owned(), config.model.clone()),
-        ("Protocol".to_owned(), config.protocol.title().to_owned()),
-    ]
 }

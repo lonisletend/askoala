@@ -295,19 +295,6 @@ impl AiChat {
             "AI Chat",
         ));
 
-        let mut metadata = match self.store.resolve(CONFIG_KEY) {
-            Ok(config) => commands::config_metadata(&config, CONFIG_KEY),
-            Err(_) => Vec::new(),
-        };
-        if !state.messages.is_empty() {
-            metadata.push(("Messages".to_owned(), state.messages.len().to_string()));
-        }
-
-        let title = if state.streaming {
-            "AI Chat · Generating…".to_owned()
-        } else {
-            "AI Chat".to_owned()
-        };
         let status = if state.streaming {
             Status::Loading
         } else {
@@ -315,11 +302,11 @@ impl AiChat {
         };
         (
             View::Detail(DetailView {
-                title,
+                title: String::new(),
                 detail: Detail {
                     body,
                     image: None,
-                    metadata,
+                    metadata: Vec::new(),
                 },
                 actions,
                 auto_scroll_bottom: true,
