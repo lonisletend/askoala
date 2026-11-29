@@ -666,6 +666,8 @@ mod tests {
     fn collect(protocol: Protocol, sse: &'static str) -> String {
         let url = run_mock(sse);
         let config = ResolvedConfig {
+            profile_id: "test".to_owned(),
+            profile_name: "Test".to_owned(),
             protocol,
             gateway_url: url,
             model: "test-model".to_owned(),
@@ -803,6 +805,8 @@ mod tests {
 
         // HTML 200 should surface a clear error instead of empty success.
         let html_cfg = ResolvedConfig {
+            profile_id: "html".to_owned(),
+            profile_name: "HTML".to_owned(),
             protocol: Protocol::OpenAiChat,
             gateway_url: run_custom("text/html; charset=utf-8", "<!doctype html><html></html>"),
             model: "m".to_owned(),
@@ -822,6 +826,8 @@ mod tests {
 
         // Non-streaming application/json response should still display text.
         let json_cfg = ResolvedConfig {
+            profile_id: "json".to_owned(),
+            profile_name: "JSON".to_owned(),
             protocol: Protocol::OpenAiChat,
             gateway_url: run_custom(
                 "application/json",

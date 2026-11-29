@@ -544,10 +544,13 @@ GNOME 完整后端流程：
 - 支持协议：`openai-chat`（OpenAI Chat Completions）、`openai-responses`（OpenAI
   Responses API）、`anthropic-messages`（Anthropic Messages API）、`google-gemini`
   （Google Gemini API），统一通过流式 SSE 返回增量文本。
-- 两级配置：插件级默认配置（必填：`protocol`、`gateway_url`、`model`，远程网关时
-  必填 `api_key`）与命令级可选覆写（任意未填字段自动降级使用插件级配置）。普通配置
-  存储在 `$XDG_CONFIG_HOME/askoala/ai.toml`，API Key 统一存于 `SecretStore`
-  （GNOME Keyring）。
+- 两级配置：插件级维护多套命名 Provider 配置（`[[profiles]]`，含协议、网关、模型、
+  超时，支持保存前测试连接）且必须选定一个默认配置（`default_profile`）；命令级通过
+  下拉列表仅从插件级已配置好的 Provider 中选择覆写（可选覆写 `temperature`/`max_tokens`），
+  未选择时自动降级使用插件默认配置。普通配置存储在 `$XDG_CONFIG_HOME/askoala/ai.toml`，
+  API Key 统一存于 `SecretStore`（GNOME Keyring）。
+- `ai.providers`（别名 `ai-config`、`aip`）：可视化管理多套命名 AI Provider，支持新增、
+  编辑（保存前默认测试）、单独测试、删除、设为插件默认或快速指定给各 AI 命令。
 - `ai.chat`（别名 `ai`、`chat`）：流式多轮对话，支持停止、重新生成、新建对话、复制与
   粘贴回复，以及表单配置与连接测试。
 - `ai.translate`（别名 `tr`、`trans`）：自适应中英互译（单词词典格式、单句译文+简注、

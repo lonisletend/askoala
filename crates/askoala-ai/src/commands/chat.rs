@@ -492,16 +492,16 @@ impl Provider for AiChat {
     }
 
     fn submit(&self, form_id: &str, values: &FormValues) -> FormOutcome {
-        if let Some(outcome) = forms::submit_settings_form(&self.store, form_id, values) {
-            if outcome.errors.is_empty() {
+        if let Some(result) = forms::submit_form(&self.store, form_id, values) {
+            if let Some(notice) = result.notice {
                 let (lock, _) = &*self.state;
                 let mut state = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.error = None;
-                state.notice = Some("Saved AI settings".to_owned());
+                state.notice = Some(notice);
             }
-            return outcome;
+            return result.outcome;
         }
         FormOutcome::error("", "Unknown form")
     }

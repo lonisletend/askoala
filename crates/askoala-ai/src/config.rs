@@ -1,9 +1,11 @@
-//! Plugin-level and per-command AI provider configuration (`ai.toml`) plus
-//! `SecretStore` integration for API keys.
+//! Plugin-level named AI provider profiles and per-command profile selection
+//! (`ai.toml`) plus `SecretStore` integration for API keys.
 //!
-//! Command-level fields override plugin-level defaults independently; omitting
-//! or clearing a command-level field automatically falls back to the plugin
-//! default.
+//! Multiple named provider profiles can be maintained at the plugin level; one
+//! of them must be selected as the plugin default. Individual commands may
+//! optionally select another plugin-configured profile (plus temperature /
+//! `max_tokens`) to override the default, and automatically fall back to the
+//! plugin default when unset.
 
 use std::{
     collections::BTreeMap,
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// `SecretStore` namespace used by the built-in AI plugin.
 pub const SECRET_PLUGIN_ID: &str = "ai";
-pub const PLUGIN_KEY_NAME: &str = "api_key";
+const LEGACY_PLUGIN_KEY_NAME: &str = "api_key";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -82,26 +84,40 @@ impl Protocol {
     }
 }
 
-/// Plugin-level defaults stored in `[provider]` of `ai.toml`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PluginProviderConfig {
-    pub protocol: Option<Protocol>,
+/// One named provider profile configured at the plugin level.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderProfile {
+    pub id: String,
+    pub name: String,
+    pub protocol: Protocol,
     pub gateway_url: String,
     pub model: String,
-    pub timeout_seconds: Option<u64>,
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u64,
+}
+
+const fn default_timeout() -> u64 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+/// Legacy v1 `[provider]` block, kept solely to migrate existing `ai.toml` files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct LegacyPluginProvider {
+    protocol: Option<Protocol>,
+    gateway_url: String,
+    model: String,
+    timeout_seconds: Option<u64>,
 }
 
 /// Optional per-command overrides stored in `[commands.<name>]` of `ai.toml`.
+/// Commands can only select among plugin-level profiles (plus optional sampling
+/// parameters).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommandOverrideConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<Protocol>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub gateway_url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub model: String,
+    pub profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,9 +127,9 @@ pub struct CommandOverrideConfig {
 impl CommandOverrideConfig {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.protocol.is_none()
-            && self.gateway_url.trim().is_empty()
-            && self.model.trim().is_empty()
+        self.profile
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
             && self.temperature.is_none()
             && self.max_tokens.is_none()
     }
@@ -123,14 +139,70 @@ impl CommandOverrideConfig {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfigFile {
-    pub provider: PluginProviderConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<ProviderProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub commands: BTreeMap<String, CommandOverrideConfig>,
+    /// Legacy v1 block read for automatic migration; never written back.
+    #[serde(default, skip_serializing)]
+    provider: Option<LegacyPluginProvider>,
 }
 
-/// Effective provider configuration resolved for one command.
+impl AiConfigFile {
+    #[must_use]
+    pub fn find_profile(&self, id: &str) -> Option<&ProviderProfile> {
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    #[must_use]
+    pub fn default_profile(&self) -> Option<&ProviderProfile> {
+        let id = self.default_profile.as_deref()?;
+        self.find_profile(id)
+    }
+
+    #[must_use]
+    pub fn unique_id(&self, name: &str) -> String {
+        let base = slugify(name);
+        if self.find_profile(&base).is_none() {
+            return base;
+        }
+        for n in 2..=999 {
+            let candidate = format!("{base}-{n}");
+            if self.find_profile(&candidate).is_none() {
+                return candidate;
+            }
+        }
+        format!("{base}-new")
+    }
+}
+
+fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "profile".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Effective provider configuration resolved for one command or profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedConfig {
+    pub profile_id: String,
+    pub profile_name: String,
     pub protocol: Protocol,
     pub gateway_url: String,
     pub model: String,
@@ -138,7 +210,7 @@ pub struct ResolvedConfig {
     pub timeout_seconds: u64,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
-    /// True if at least one field came from the command-level override.
+    /// True if this command overrides the plugin default profile or sampling settings.
     pub overridden: bool,
 }
 
@@ -164,7 +236,8 @@ impl ConfigStore {
         &self.secrets
     }
 
-    /// Loads `ai.toml`; a missing file yields empty defaults.
+    /// Loads `ai.toml`, automatically migrating any legacy v1 `[provider]`
+    /// section into a named profile so existing configs keep working seamlessly.
     ///
     /// # Errors
     ///
@@ -177,8 +250,49 @@ impl ConfigStore {
             }
             Err(error) => return Err(format!("cannot read {}: {error}", self.path.display())),
         };
-        toml::from_str(&text)
-            .map_err(|error| format!("{} is invalid: {}", self.path.display(), error.message()))
+        let mut file: AiConfigFile = toml::from_str(&text)
+            .map_err(|error| format!("{} is invalid: {}", self.path.display(), error.message()))?;
+        self.migrate_legacy(&mut file);
+        Ok(file)
+    }
+
+    fn migrate_legacy(&self, file: &mut AiConfigFile) {
+        let Some(legacy) = file.provider.take() else {
+            return;
+        };
+        if !file.profiles.is_empty() {
+            return;
+        }
+        let Some(protocol) = legacy.protocol else {
+            return;
+        };
+        let gateway_url = legacy.gateway_url.trim().to_owned();
+        let model = legacy.model.trim().to_owned();
+        if gateway_url.is_empty() || model.is_empty() {
+            return;
+        }
+        let id = "default".to_owned();
+        let name = model.clone();
+        file.profiles.push(ProviderProfile {
+            id: id.clone(),
+            name,
+            protocol,
+            gateway_url,
+            model,
+            timeout_seconds: legacy
+                .timeout_seconds
+                .unwrap_or(DEFAULT_TIMEOUT_SECS)
+                .clamp(5, 300),
+        });
+        file.default_profile = Some(id.clone());
+        // Copy legacy API key to the profile secret slot if not already present.
+        if self.get_profile_api_key(&id).ok().flatten().is_none()
+            && let Ok(Some(legacy_key)) = self.secrets.get(SECRET_PLUGIN_ID, LEGACY_PLUGIN_KEY_NAME)
+            && !legacy_key.trim().is_empty()
+        {
+            let _ = self.set_profile_api_key(&id, Some(&legacy_key));
+        }
+        let _ = self.save(file);
     }
 
     /// Writes `ai.toml` atomically (temporary file + rename).
@@ -188,6 +302,7 @@ impl ConfigStore {
     /// Returns an error if serialization or file writing fails.
     pub fn save(&self, config: &AiConfigFile) -> Result<(), String> {
         let mut cleaned = config.clone();
+        cleaned.provider = None;
         cleaned.commands.retain(|_, cmd| !cmd.is_empty());
         let mut text = String::from(
             "# Askoala AI plugin configuration. API keys are stored in the system keyring.\n\n",
@@ -206,120 +321,196 @@ impl ConfigStore {
     }
 
     #[must_use]
-    pub fn command_secret_key(command: &str) -> String {
-        format!("{command}.api_key")
+    pub fn profile_secret_key(profile_id: &str) -> String {
+        format!("profile.{profile_id}.api_key")
     }
 
-    /// Reads the plugin-level or command-level API key from `SecretStore`.
+    /// Reads the API key for `profile_id` from `SecretStore`.
     ///
     /// # Errors
     ///
     /// Returns a message when the secret store cannot be read.
-    pub fn get_api_key(&self, command: Option<&str>) -> Result<Option<String>, String> {
-        let key = command.map_or_else(|| PLUGIN_KEY_NAME.to_owned(), Self::command_secret_key);
+    pub fn get_profile_api_key(&self, profile_id: &str) -> Result<Option<String>, String> {
+        let key = Self::profile_secret_key(profile_id);
+        let value = self
+            .secrets
+            .get(SECRET_PLUGIN_ID, &key)?
+            .filter(|text| !text.trim().is_empty());
+        if value.is_some() || profile_id != "default" {
+            return Ok(value);
+        }
         self.secrets
-            .get(SECRET_PLUGIN_ID, &key)
-            .map(|value| value.filter(|text| !text.trim().is_empty()))
+            .get(SECRET_PLUGIN_ID, LEGACY_PLUGIN_KEY_NAME)
+            .map(|v| v.filter(|text| !text.trim().is_empty()))
     }
 
-    /// Saves or deletes an API key in `SecretStore`.
+    /// Saves or deletes the API key for `profile_id` in `SecretStore`.
     ///
     /// # Errors
     ///
     /// Returns a message when the secret store rejects the write.
-    pub fn set_api_key(&self, command: Option<&str>, value: Option<&str>) -> Result<(), String> {
-        let key = command.map_or_else(|| PLUGIN_KEY_NAME.to_owned(), Self::command_secret_key);
+    pub fn set_profile_api_key(&self, profile_id: &str, value: Option<&str>) -> Result<(), String> {
+        let key = Self::profile_secret_key(profile_id);
         self.secrets.set(SECRET_PLUGIN_ID, &key, value)
     }
 
-    /// Checks whether the mandatory plugin-level provider settings are complete.
-    #[must_use]
-    pub fn missing_plugin_fields(&self) -> Vec<&'static str> {
-        let Ok(file) = self.load() else {
-            return vec!["ai.toml"];
-        };
-        let mut missing = Vec::new();
-        if file.provider.protocol.is_none() {
-            missing.push("Protocol");
-        }
-        if file.provider.gateway_url.trim().is_empty() {
-            missing.push("Gateway URL");
-        }
-        if file.provider.model.trim().is_empty() {
-            missing.push("Model");
-        }
-        let needs_key = !is_local_gateway(&file.provider.gateway_url);
-        let has_key = self.get_api_key(None).ok().flatten().is_some();
-        if needs_key && !has_key {
-            missing.push("API Key");
-        }
-        missing
-    }
-
-    /// Resolves effective provider configuration for `command` (e.g. `"chat"`
-    /// or `"translate"`): command overrides take precedence, falling back
-    /// field-by-field to plugin-level defaults.
+    /// Sets the active plugin-level default profile.
     ///
     /// # Errors
     ///
-    /// Returns an error if plugin-level required configuration is missing or
-    /// `ai.toml` / the keyring cannot be read.
+    /// Returns an error if `profile_id` does not exist or saving fails.
+    pub fn set_default_profile(&self, profile_id: &str) -> Result<String, String> {
+        let mut file = self.load()?;
+        let Some(profile) = file.find_profile(profile_id).cloned() else {
+            return Err(format!("Provider profile {profile_id:?} not found"));
+        };
+        file.default_profile = Some(profile.id);
+        self.save(&file)?;
+        Ok(profile.name)
+    }
+
+    /// Assigns `profile_id` (or `None` to inherit default) to `command`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `profile_id` does not exist or saving fails.
+    pub fn set_command_profile(
+        &self,
+        command: &str,
+        profile_id: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let mut file = self.load()?;
+        let resolved_name = if let Some(id) = profile_id {
+            let Some(profile) = file.find_profile(id) else {
+                return Err(format!("Provider profile {id:?} not found"));
+            };
+            Some(profile.name.clone())
+        } else {
+            None
+        };
+        let entry = file.commands.entry(command.to_owned()).or_default();
+        entry.profile = profile_id.map(str::to_owned);
+        self.save(&file)?;
+        Ok(resolved_name)
+    }
+
+    /// Deletes `profile_id`, its keyring entry, and any command references.
+    /// If it was the plugin default, selects the first remaining profile (or
+    /// clears `default_profile` if none remain).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `profile_id` does not exist or saving fails.
+    pub fn delete_profile(&self, profile_id: &str) -> Result<String, String> {
+        let mut file = self.load()?;
+        let Some(pos) = file.profiles.iter().position(|p| p.id == profile_id) else {
+            return Err(format!("Provider profile {profile_id:?} not found"));
+        };
+        let removed = file.profiles.remove(pos);
+        for cmd in file.commands.values_mut() {
+            if cmd.profile.as_deref() == Some(profile_id) {
+                cmd.profile = None;
+            }
+        }
+        if file.default_profile.as_deref() == Some(profile_id) {
+            file.default_profile = file.profiles.first().map(|p| p.id.clone());
+        }
+        self.save(&file)?;
+        let _ = self.set_profile_api_key(profile_id, None);
+        Ok(removed.name)
+    }
+
+    /// Returns why the mandatory plugin-level configuration is incomplete, or
+    /// `None` when a valid default profile is ready.
+    #[must_use]
+    pub fn missing_plugin_reason(&self) -> Option<String> {
+        let file = match self.load() {
+            Ok(file) => file,
+            Err(error) => return Some(error),
+        };
+        if file.profiles.is_empty() {
+            return Some("No AI provider profiles configured yet".to_owned());
+        }
+        let Some(default) = file.default_profile() else {
+            return Some("No default AI provider profile selected".to_owned());
+        };
+        if !is_local_gateway(&default.gateway_url)
+            && self
+                .get_profile_api_key(&default.id)
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            return Some(format!(
+                "Default profile “{}” is missing its API Key",
+                default.name
+            ));
+        }
+        None
+    }
+
+    /// Resolves one specific saved profile into a [`ResolvedConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the profile does not exist or is missing its API key.
+    pub fn resolve_profile(&self, profile_id: &str) -> Result<ResolvedConfig, String> {
+        let file = self.load()?;
+        let profile = file
+            .find_profile(profile_id)
+            .ok_or_else(|| format!("Provider profile {profile_id:?} not found"))?;
+        self.build_resolved(profile, None, false)
+    }
+
+    /// Resolves effective provider configuration for `command` (e.g. `"chat"`
+    /// or `"translate"`). Uses the command's selected plugin profile if valid,
+    /// otherwise falls back to the mandatory plugin default profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no plugin default profile is configured or the
+    /// selected profile is missing its API key.
     pub fn resolve(&self, command: &str) -> Result<ResolvedConfig, String> {
         let file = self.load()?;
         let override_cfg = file.commands.get(command);
-
-        let cmd_protocol = override_cfg.and_then(|cfg| cfg.protocol);
-        let protocol = cmd_protocol
-            .or(file.provider.protocol)
-            .ok_or_else(|| "AI Provider is not configured (missing protocol)".to_owned())?;
-
-        let cmd_url = override_cfg
-            .map(|cfg| cfg.gateway_url.trim())
-            .filter(|url| !url.is_empty());
-        let gateway_url = cmd_url
-            .or_else(|| {
-                let url = file.provider.gateway_url.trim();
-                (!url.is_empty()).then_some(url)
-            })
-            .ok_or_else(|| "AI Provider is not configured (missing gateway URL)".to_owned())?
-            .to_owned();
-
-        let cmd_model = override_cfg
-            .map(|cfg| cfg.model.trim())
-            .filter(|model| !model.is_empty());
-        let model = cmd_model
-            .or_else(|| {
-                let model = file.provider.model.trim();
-                (!model.is_empty()).then_some(model)
-            })
-            .ok_or_else(|| "AI Provider is not configured (missing model)".to_owned())?
-            .to_owned();
-
-        let cmd_key = self.get_api_key(Some(command))?;
-        let plugin_key = self.get_api_key(None)?;
-        let api_key = cmd_key.clone().or(plugin_key);
-
-        if api_key.is_none() && !is_local_gateway(&gateway_url) {
-            return Err("AI Provider is not configured (missing API key)".to_owned());
-        }
-
-        let overridden = cmd_protocol.is_some()
-            || cmd_url.is_some()
-            || cmd_model.is_some()
-            || cmd_key.is_some()
+        let cmd_profile = override_cfg
+            .and_then(|cfg| cfg.profile.as_deref())
+            .and_then(|id| file.find_profile(id));
+        let (profile, profile_overridden) = if let Some(profile) = cmd_profile {
+            (
+                profile,
+                file.default_profile.as_deref() != Some(profile.id.as_str()),
+            )
+        } else {
+            let default = file.default_profile().ok_or_else(|| {
+                "No default AI provider profile selected — configure one in AI Providers".to_owned()
+            })?;
+            (default, false)
+        };
+        let overridden = profile_overridden
             || override_cfg
                 .is_some_and(|cfg| cfg.temperature.is_some() || cfg.max_tokens.is_some());
+        self.build_resolved(profile, override_cfg, overridden)
+    }
 
+    fn build_resolved(
+        &self,
+        profile: &ProviderProfile,
+        override_cfg: Option<&CommandOverrideConfig>,
+        overridden: bool,
+    ) -> Result<ResolvedConfig, String> {
+        let api_key = self.get_profile_api_key(&profile.id)?;
+        if api_key.is_none() && !is_local_gateway(&profile.gateway_url) {
+            return Err(format!("Profile “{}” is missing an API key", profile.name));
+        }
         Ok(ResolvedConfig {
-            protocol,
-            gateway_url,
-            model,
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            protocol: profile.protocol,
+            gateway_url: profile.gateway_url.clone(),
+            model: profile.model.clone(),
             api_key,
-            timeout_seconds: file
-                .provider
-                .timeout_seconds
-                .unwrap_or(DEFAULT_TIMEOUT_SECS)
-                .clamp(5, 300),
+            timeout_seconds: profile.timeout_seconds.clamp(5, 300),
             temperature: override_cfg.and_then(|cfg| cfg.temperature),
             max_tokens: override_cfg.and_then(|cfg| cfg.max_tokens),
             overridden,
@@ -370,69 +561,103 @@ pub fn is_local_gateway(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::BTreeMap, fs, sync::Arc};
 
-    use askoala_plugin_runtime::settings::MemorySecrets;
+    use askoala_plugin_runtime::{SecretStore, settings::MemorySecrets};
 
     use super::{
-        AiConfigFile, CommandOverrideConfig, ConfigStore, PluginProviderConfig, Protocol,
+        AiConfigFile, CommandOverrideConfig, ConfigStore, Protocol, ProviderProfile,
         is_local_gateway,
     };
 
     #[test]
-    fn command_override_falls_back_field_by_field_to_plugin_defaults() {
+    fn manages_multiple_named_profiles_and_command_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = Arc::new(MemorySecrets::default());
         let store = ConfigStore::new(dir.path().join("ai.toml"), secrets);
 
-        assert_eq!(
-            store.missing_plugin_fields(),
-            ["Protocol", "Gateway URL", "Model", "API Key"]
-        );
+        assert!(store.missing_plugin_reason().is_some());
 
         let mut cfg = AiConfigFile {
-            provider: PluginProviderConfig {
-                protocol: Some(Protocol::OpenAiChat),
-                gateway_url: "https://api.openai.com/v1".to_owned(),
-                model: "gpt-4o-mini".to_owned(),
-                timeout_seconds: Some(45),
-            },
-            commands: std::collections::BTreeMap::new(),
+            default_profile: Some("openai-fast".to_owned()),
+            profiles: vec![
+                ProviderProfile {
+                    id: "openai-fast".to_owned(),
+                    name: "OpenAI Fast".to_owned(),
+                    protocol: Protocol::OpenAiChat,
+                    gateway_url: "https://api.openai.com/v1".to_owned(),
+                    model: "gpt-4o-mini".to_owned(),
+                    timeout_seconds: 45,
+                },
+                ProviderProfile {
+                    id: "gemini-flash".to_owned(),
+                    name: "Gemini Flash".to_owned(),
+                    protocol: Protocol::GoogleGemini,
+                    gateway_url: "https://generativelanguage.googleapis.com/v1beta".to_owned(),
+                    model: "gemini-2.5-flash".to_owned(),
+                    timeout_seconds: 60,
+                },
+            ],
+            commands: BTreeMap::new(),
+            provider: None,
         };
         cfg.commands.insert(
             "translate".to_owned(),
             CommandOverrideConfig {
-                protocol: Some(Protocol::GoogleGemini),
-                gateway_url: "https://generativelanguage.googleapis.com/v1beta".to_owned(),
-                model: "gemini-2.5-flash".to_owned(),
+                profile: Some("gemini-flash".to_owned()),
                 temperature: Some(0.2),
                 max_tokens: None,
             },
         );
         store.save(&cfg).unwrap();
-        store.set_api_key(None, Some("sk-plugin")).unwrap();
         store
-            .set_api_key(Some("translate"), Some("gemini-key"))
+            .set_profile_api_key("openai-fast", Some("sk-openai"))
+            .unwrap();
+        store
+            .set_profile_api_key("gemini-flash", Some("sk-gemini"))
             .unwrap();
 
-        assert!(store.missing_plugin_fields().is_empty());
+        assert!(store.missing_plugin_reason().is_none());
 
         let chat = store.resolve("chat").unwrap();
+        assert_eq!(chat.profile_name, "OpenAI Fast");
         assert_eq!(chat.protocol, Protocol::OpenAiChat);
-        assert_eq!(chat.model, "gpt-4o-mini");
-        assert_eq!(chat.api_key.as_deref(), Some("sk-plugin"));
+        assert_eq!(chat.api_key.as_deref(), Some("sk-openai"));
         assert!(!chat.overridden);
 
         let translate = store.resolve("translate").unwrap();
+        assert_eq!(translate.profile_name, "Gemini Flash");
         assert_eq!(translate.protocol, Protocol::GoogleGemini);
-        assert_eq!(translate.model, "gemini-2.5-flash");
-        assert_eq!(translate.api_key.as_deref(), Some("gemini-key"));
+        assert_eq!(translate.api_key.as_deref(), Some("sk-gemini"));
         assert!(translate.overridden);
 
-        // Clearing command API key falls back to plugin key.
-        store.set_api_key(Some("translate"), None).unwrap();
+        // Deleting the overridden profile cleanly falls back to plugin default.
+        store.delete_profile("gemini-flash").unwrap();
         let translate = store.resolve("translate").unwrap();
-        assert_eq!(translate.api_key.as_deref(), Some("sk-plugin"));
+        assert_eq!(translate.profile_name, "OpenAI Fast");
+        assert_eq!(translate.api_key.as_deref(), Some("sk-openai"));
+    }
+
+    #[test]
+    fn migrates_legacy_single_provider_config_and_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai.toml");
+        fs::write(
+            &path,
+            "[provider]\nprotocol = \"openai-chat\"\ngateway_url = \"https://www.micuapi.ai\"\nmodel = \"deepseek-v4\"\ntimeout_seconds = 90\n",
+        )
+        .unwrap();
+        let secrets = Arc::new(MemorySecrets::default());
+        secrets
+            .set(super::SECRET_PLUGIN_ID, "api_key", Some("sk-legacy"))
+            .unwrap();
+        let store = ConfigStore::new(path, secrets);
+
+        let resolved = store.resolve("chat").unwrap();
+        assert_eq!(resolved.profile_id, "default");
+        assert_eq!(resolved.profile_name, "deepseek-v4");
+        assert_eq!(resolved.api_key.as_deref(), Some("sk-legacy"));
+        assert_eq!(resolved.timeout_seconds, 90);
     }
 
     #[test]

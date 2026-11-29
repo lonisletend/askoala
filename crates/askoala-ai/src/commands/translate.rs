@@ -140,7 +140,7 @@ impl AiTranslate {
             trimmed.clone_into(&mut state.draft);
             state.source_hint = Some(origin_label.to_owned());
         }
-        if self.store.missing_plugin_fields().is_empty() {
+        if self.store.missing_plugin_reason().is_none() {
             self.start_translation(trimmed.to_owned(), Direction::Auto);
         }
     }
@@ -517,16 +517,16 @@ impl Provider for AiTranslate {
     }
 
     fn submit(&self, form_id: &str, values: &FormValues) -> FormOutcome {
-        if let Some(outcome) = forms::submit_settings_form(&self.store, form_id, values) {
-            if outcome.errors.is_empty() {
+        if let Some(result) = forms::submit_form(&self.store, form_id, values) {
+            if let Some(notice) = result.notice {
                 let (lock, _) = &*self.state;
                 let mut state = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.error = None;
-                state.notice = Some("Saved AI settings".to_owned());
+                state.notice = Some(notice);
             }
-            return outcome;
+            return result.outcome;
         }
         FormOutcome::error("", "Unknown form")
     }

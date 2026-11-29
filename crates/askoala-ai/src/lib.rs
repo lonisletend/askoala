@@ -14,9 +14,10 @@ use askoala_plugin_runtime::SecretStore;
 
 pub use commands::{
     chat::{AiChat, COMMAND_ID as CHAT_COMMAND_ID},
+    providers::{AiProviders, COMMAND_ID as PROVIDERS_COMMAND_ID},
     translate::{AiTranslate, COMMAND_ID as TRANSLATE_COMMAND_ID},
 };
-pub use config::{ConfigStore, Protocol, ResolvedConfig};
+pub use config::{ConfigStore, Protocol, ProviderProfile, ResolvedConfig};
 
 /// Optional desktop paste bridge used by AI commands to paste replies directly
 /// into the window that was active before Askoala.
@@ -31,6 +32,7 @@ pub trait TextPaster: Send + Sync {
 
 /// Built-in AI plugin bundle holding the shared config store and commands.
 pub struct AiPlugin {
+    providers_cmd: Arc<AiProviders>,
     chat: Arc<AiChat>,
     translate: Arc<AiTranslate>,
 }
@@ -43,9 +45,14 @@ impl AiPlugin {
         paster: Option<Arc<dyn TextPaster>>,
     ) -> Self {
         let store = ConfigStore::new(config_path, secrets);
+        let providers_cmd = Arc::new(AiProviders::new(store.clone()));
         let chat = Arc::new(AiChat::new(store.clone(), paster.clone()));
         let translate = Arc::new(AiTranslate::new(store, paster));
-        Self { chat, translate }
+        Self {
+            providers_cmd,
+            chat,
+            translate,
+        }
     }
 
     #[must_use]
@@ -53,6 +60,7 @@ impl AiPlugin {
         vec![
             Arc::clone(&self.chat) as Arc<dyn Provider>,
             Arc::clone(&self.translate) as Arc<dyn Provider>,
+            Arc::clone(&self.providers_cmd) as Arc<dyn Provider>,
         ]
     }
 

@@ -1,5 +1,6 @@
-//! Declarative settings forms for plugin-level AI defaults and per-command
-//! overrides, reusing Askoala's generic Form protocol.
+//! Forms for adding/editing named AI provider profiles (with test-before-save),
+//! selecting the mandatory plugin-level default profile, and choosing a
+//! command-level profile override strictly from plugin-configured profiles.
 
 use std::collections::BTreeMap;
 
@@ -8,246 +9,372 @@ use askoala_core::{
     view::{FieldKind, FieldValue, Form, FormField, FormValues, SelectOption},
 };
 
-use crate::config::{
-    CommandOverrideConfig, ConfigStore, DEFAULT_TIMEOUT_SECS, Protocol, is_local_gateway,
-    validate_gateway_url,
+use crate::{
+    client,
+    config::{
+        ConfigStore, DEFAULT_TIMEOUT_SECS, Protocol, ProviderProfile, ResolvedConfig,
+        is_local_gateway, validate_gateway_url,
+    },
 };
 
-pub const PLUGIN_SETTINGS_FORM: &str = "ai:settings:plugin";
-pub const COMMAND_SETTINGS_PREFIX: &str = "ai:settings:cmd:";
+pub const FORM_PROFILE_ADD: &str = "ai:profile:add";
+pub const FORM_PROFILE_EDIT_PREFIX: &str = "ai:profile:edit:";
+pub const FORM_SELECT_DEFAULT: &str = "ai:default-profile";
+pub const FORM_COMMAND_PREFIX: &str = "ai:command:";
+const INHERIT_VALUE: &str = "__inherit__";
 
-const INHERIT_VALUE: &str = "inherit";
-const SAVED_SECRET_HINT: &str = "Saved — leave empty to keep, type a space to clear";
+/// Outcome of submitting an AI form plus an optional human-readable notice.
+pub struct SubmitResult {
+    pub outcome: FormOutcome,
+    pub notice: Option<String>,
+}
 
-/// Builds the mandatory plugin-level AI provider configuration form.
-#[must_use]
-pub fn plugin_settings_form(store: &ConfigStore) -> Form {
-    let cfg = store.load().unwrap_or_default();
-    let has_key = store.get_api_key(None).ok().flatten().is_some();
-    let protocol_options: Vec<SelectOption> = Protocol::ALL
+fn protocol_options() -> Vec<SelectOption> {
+    Protocol::ALL
         .iter()
         .map(|protocol| SelectOption {
             value: protocol.id().to_owned(),
             title: protocol.title().to_owned(),
         })
-        .collect();
-    let selected_protocol = cfg
-        .provider
-        .protocol
-        .unwrap_or(Protocol::OpenAiChat)
+        .collect()
+}
+
+fn profile_options(store: &ConfigStore, include_inherit: bool) -> (Vec<SelectOption>, String) {
+    let file = store.load().unwrap_or_default();
+    let default_name = file
+        .default_profile()
+        .map_or("None", |profile| profile.name.as_str());
+    let mut options = Vec::new();
+    if include_inherit {
+        options.push(SelectOption {
+            value: INHERIT_VALUE.to_owned(),
+            title: format!("Use Plugin Default ({default_name})"),
+        });
+    }
+    for profile in &file.profiles {
+        options.push(SelectOption {
+            value: profile.id.clone(),
+            title: format!("{} ({})", profile.name, profile.model),
+        });
+    }
+    (options, default_name.to_owned())
+}
+
+/// Form for adding a new named AI provider profile.
+#[must_use]
+pub fn add_profile_form(store: &ConfigStore) -> Form {
+    profile_form(store, None)
+}
+
+/// Form for editing an existing named AI provider profile.
+#[must_use]
+pub fn edit_profile_form(store: &ConfigStore, profile_id: &str) -> Form {
+    profile_form(store, Some(profile_id))
+}
+
+fn profile_form(store: &ConfigStore, edit_id: Option<&str>) -> Form {
+    let file = store.load().unwrap_or_default();
+    let existing = edit_id.and_then(|id| file.find_profile(id));
+    let protocol_value = existing
+        .map_or(Protocol::OpenAiChat, |p| p.protocol)
         .id()
         .to_owned();
-    let timeout = cfg
-        .provider
-        .timeout_seconds
-        .unwrap_or(DEFAULT_TIMEOUT_SECS)
-        .to_string();
+    let has_secret = edit_id
+        .and_then(|id| store.get_profile_api_key(id).ok().flatten())
+        .is_some();
+    let (id, title, submit_title) = if let Some(profile) = existing {
+        (
+            format!("{FORM_PROFILE_EDIT_PREFIX}{}", profile.id),
+            format!("Edit Provider · {}", profile.name),
+            "Test & Save".to_owned(),
+        )
+    } else {
+        (
+            FORM_PROFILE_ADD.to_owned(),
+            "Add AI Provider Profile".to_owned(),
+            "Test & Save".to_owned(),
+        )
+    };
 
     Form {
-        id: PLUGIN_SETTINGS_FORM.to_owned(),
-        title: "AI Provider Settings".to_owned(),
-        description: Some(format!(
-            "Default AI provider shared by all AI commands. Saved in {}; API key stored in {}.",
-            store.path().display(),
-            store.secrets().describe()
-        )),
+        id,
+        title,
+        description: Some(
+            "Maintain reusable named provider profiles here. When “Test connection before saving” \
+             is checked, Askoala verifies the endpoint before saving; uncheck it to save offline."
+                .to_owned(),
+        ),
         fields: vec![
+            FormField::text(
+                "name",
+                "Profile Name",
+                existing.map_or_else(String::new, |p| p.name.clone()),
+            )
+            .placeholder("DeepSeek Flash / Claude Sonnet / Ollama Local")
+            .required(),
             FormField {
                 id: "protocol".to_owned(),
                 label: "Protocol".to_owned(),
                 kind: FieldKind::Select {
-                    options: protocol_options,
-                    value: selected_protocol,
+                    options: protocol_options(),
+                    value: protocol_value,
                 },
                 required: true,
-                info: Some("API protocol spoken by your gateway.".to_owned()),
+                info: Some("Use ← / → or click to choose API protocol.".to_owned()),
             },
-            FormField::text("gateway_url", "Gateway URL", cfg.provider.gateway_url)
-                .placeholder("https://api.openai.com/v1")
-                .required()
-                .info("Base URL including version path (e.g. /v1 or /v1beta)."),
-            FormField::text("model", "Model", cfg.provider.model)
-                .placeholder("gpt-4o-mini")
-                .required()
-                .info("Model identifier sent to the gateway."),
+            FormField::text(
+                "gateway_url",
+                "Gateway URL",
+                existing.map_or_else(String::new, |p| p.gateway_url.clone()),
+            )
+            .placeholder(Protocol::OpenAiChat.example_gateway())
+            .required()
+            .info("Base URL (bare domain auto-appends /v1 or /v1beta)."),
+            FormField::text(
+                "model",
+                "Model",
+                existing.map_or_else(String::new, |p| p.model.clone()),
+            )
+            .placeholder("gpt-4o-mini / claude-sonnet-4-20250514 / gemini-2.5-flash")
+            .required(),
             FormField {
                 id: "api_key".to_owned(),
                 label: "API Key".to_owned(),
                 kind: FieldKind::Password {
-                    placeholder: if has_key {
-                        SAVED_SECRET_HINT.to_owned()
+                    placeholder: if has_secret {
+                        "Saved — leave empty to keep, or enter new key".to_owned()
                     } else {
-                        "sk-…".to_owned()
+                        "sk-… (optional for localhost)".to_owned()
                     },
                 },
-                required: !has_key,
-                info: Some(
-                    "Required for remote gateways; optional for localhost (Ollama / vLLM)."
-                        .to_owned(),
-                ),
+                required: false,
+                info: Some(format!(
+                    "Stored securely in {}.",
+                    store.secrets().describe()
+                )),
             },
-            FormField::text("timeout_seconds", "Timeout (s)", timeout)
-                .placeholder("60")
-                .info("Request timeout in seconds (5–300)."),
+            FormField::text(
+                "timeout_seconds",
+                "Timeout (sec)",
+                existing
+                    .map_or(DEFAULT_TIMEOUT_SECS, |p| p.timeout_seconds)
+                    .to_string(),
+            )
+            .placeholder("60")
+            .info("5–300 seconds."),
+            FormField {
+                id: "test_before_save".to_owned(),
+                label: "Test before save".to_owned(),
+                kind: FieldKind::Checkbox { value: true },
+                required: false,
+                info: Some("Verify connectivity & model before saving this profile.".to_owned()),
+            },
         ],
-        submit_title: "Save".to_owned(),
+        submit_title,
         destructive: false,
     }
 }
 
-/// Builds an optional per-command override form; empty fields inherit plugin defaults.
+/// Form for switching the mandatory plugin-level default provider profile.
 #[must_use]
-pub fn command_settings_form(store: &ConfigStore, command: &str, command_title: &str) -> Form {
-    let cfg = store.load().unwrap_or_default();
-    let current = cfg.commands.get(command).cloned().unwrap_or_default();
-    let has_key = store.get_api_key(Some(command)).ok().flatten().is_some();
-
-    let mut protocol_options = vec![SelectOption {
-        value: INHERIT_VALUE.to_owned(),
-        title: "Inherit from AI Plugin".to_owned(),
-    }];
-    protocol_options.extend(Protocol::ALL.iter().map(|protocol| SelectOption {
-        value: protocol.id().to_owned(),
-        title: protocol.title().to_owned(),
-    }));
-    let selected_protocol = current
-        .protocol
-        .map_or_else(|| INHERIT_VALUE.to_owned(), |p| p.id().to_owned());
+pub fn default_profile_form(store: &ConfigStore) -> Form {
+    let file = store.load().unwrap_or_default();
+    let (options, _) = profile_options(store, false);
+    let current = file
+        .default_profile()
+        .map(|p| p.id.clone())
+        .or_else(|| file.profiles.first().map(|p| p.id.clone()))
+        .unwrap_or_default();
 
     Form {
-        id: format!("{COMMAND_SETTINGS_PREFIX}{command}"),
-        title: format!("{command_title} Model Override"),
+        id: FORM_SELECT_DEFAULT.to_owned(),
+        title: "Select Default AI Provider".to_owned(),
         description: Some(
-            "Optional per-command override. Leave any field empty to inherit the plugin default."
+            "Every AI command uses this plugin-level default profile unless overridden.".to_owned(),
+        ),
+        fields: vec![FormField {
+            id: "profile".to_owned(),
+            label: "Default Profile".to_owned(),
+            kind: FieldKind::Select {
+                options,
+                value: current,
+            },
+            required: true,
+            info: Some("Use ← / → to switch among configured provider profiles.".to_owned()),
+        }],
+        submit_title: "Set Default".to_owned(),
+        destructive: false,
+    }
+}
+
+/// Form for choosing a command-level profile override strictly from the
+/// plugin-level configured profiles, plus optional temperature / `max_tokens`.
+#[must_use]
+pub fn command_override_form(store: &ConfigStore, command: &str, command_title: &str) -> Form {
+    let file = store.load().unwrap_or_default();
+    let current = file.commands.get(command).cloned().unwrap_or_default();
+    let (options, _) = profile_options(store, true);
+    let selected = current
+        .profile
+        .filter(|id| file.find_profile(id).is_some())
+        .unwrap_or_else(|| INHERIT_VALUE.to_owned());
+
+    Form {
+        id: format!("{FORM_COMMAND_PREFIX}{command}"),
+        title: format!("{command_title} Provider"),
+        description: Some(
+            "Pick any provider profile configured in AI Providers, or inherit the plugin default."
                 .to_owned(),
         ),
         fields: vec![
             FormField {
-                id: "protocol".to_owned(),
-                label: "Protocol".to_owned(),
+                id: "profile".to_owned(),
+                label: "Provider Profile".to_owned(),
                 kind: FieldKind::Select {
-                    options: protocol_options,
-                    value: selected_protocol,
+                    options,
+                    value: selected,
                 },
                 required: false,
-                info: None,
-            },
-            FormField::text("gateway_url", "Gateway URL", current.gateway_url)
-                .placeholder("Inherit from AI Plugin")
-                .info("Leave empty to use the plugin default gateway."),
-            FormField::text("model", "Model", current.model)
-                .placeholder("Inherit from AI Plugin")
-                .info("Leave empty to use the plugin default model."),
-            FormField {
-                id: "api_key".to_owned(),
-                label: "API Key".to_owned(),
-                kind: FieldKind::Password {
-                    placeholder: if has_key {
-                        SAVED_SECRET_HINT.to_owned()
-                    } else {
-                        "Inherit from AI Plugin".to_owned()
-                    },
-                },
-                required: false,
-                info: Some("Only needed if this command uses a different key.".to_owned()),
+                info: Some("Use ← / → to switch quickly between saved profiles.".to_owned()),
             },
             FormField::text(
                 "temperature",
                 "Temperature",
                 current
                     .temperature
-                    .map(|t| format!("{t}"))
-                    .unwrap_or_default(),
+                    .map_or_else(String::new, |t| format!("{t}")),
             )
-            .placeholder("Default")
-            .info("Optional sampling temperature (0.0–2.0)."),
+            .placeholder("Optional (0.0 – 2.0)"),
             FormField::text(
                 "max_tokens",
                 "Max Tokens",
                 current
                     .max_tokens
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
+                    .map_or_else(String::new, |n| n.to_string()),
             )
-            .placeholder("Default")
-            .info("Optional maximum output tokens (64–65536)."),
+            .placeholder("Optional (e.g. 2048)"),
         ],
-        submit_title: "Save".to_owned(),
+        submit_title: "Apply".to_owned(),
         destructive: false,
     }
 }
 
-/// Validates and persists either the plugin settings form or a command override form.
+/// Handles submission of any AI configuration form; returns `None` if `form_id`
+/// does not belong to the AI plugin.
 #[must_use]
-pub fn submit_settings_form(
+pub fn submit_form(
     store: &ConfigStore,
     form_id: &str,
     values: &FormValues,
-) -> Option<FormOutcome> {
-    if form_id == PLUGIN_SETTINGS_FORM {
-        return Some(submit_plugin_form(store, values));
+) -> Option<SubmitResult> {
+    if form_id == FORM_PROFILE_ADD {
+        return Some(submit_profile_form(store, None, values));
     }
-    if let Some(command) = form_id.strip_prefix(COMMAND_SETTINGS_PREFIX) {
-        return Some(submit_command_form(store, command, values));
+    if let Some(profile_id) = form_id.strip_prefix(FORM_PROFILE_EDIT_PREFIX) {
+        return Some(submit_profile_form(store, Some(profile_id), values));
+    }
+    if form_id == FORM_SELECT_DEFAULT {
+        return Some(submit_default_profile_form(store, values));
+    }
+    if let Some(command) = form_id.strip_prefix(FORM_COMMAND_PREFIX) {
+        return Some(submit_command_override_form(store, command, values));
     }
     None
 }
 
-fn submit_plugin_form(store: &ConfigStore, values: &FormValues) -> FormOutcome {
+fn field_text(values: &FormValues, key: &str) -> String {
+    values
+        .get(key)
+        .map(FieldValue::as_text)
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn field_bool(values: &FormValues, key: &str, default: bool) -> bool {
+    match values.get(key) {
+        Some(FieldValue::Bool(value)) => *value,
+        _ => default,
+    }
+}
+
+struct ParsedProfileForm {
+    profile: ProviderProfile,
+    api_key: Option<String>,
+    test_before_save: bool,
+}
+
+fn parse_profile_form(
+    store: &ConfigStore,
+    config: &crate::config::AiConfigFile,
+    edit_id: Option<&str>,
+    values: &FormValues,
+) -> Result<ParsedProfileForm, BTreeMap<String, String>> {
     let mut errors = BTreeMap::new();
-    let protocol_str = field_text(values, "protocol");
-    let protocol = Protocol::parse(&protocol_str);
+
+    let name = field_text(values, "name");
+    if name.is_empty() {
+        errors.insert("name".to_owned(), "Profile name is required".to_owned());
+    } else if config
+        .profiles
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(&name) && Some(p.id.as_str()) != edit_id)
+    {
+        errors.insert(
+            "name".to_owned(),
+            format!("A profile named “{name}” already exists"),
+        );
+    }
+
+    let protocol = Protocol::parse(&field_text(values, "protocol"));
     if protocol.is_none() {
         errors.insert(
             "protocol".to_owned(),
             "Choose a supported protocol".to_owned(),
         );
     }
+
     let gateway_url = field_text(values, "gateway_url");
-    if gateway_url.is_empty() {
-        errors.insert(
-            "gateway_url".to_owned(),
-            "Gateway URL is required".to_owned(),
-        );
-    } else if let Err(message) = validate_gateway_url(&gateway_url) {
+    if let Err(message) = validate_gateway_url(&gateway_url) {
         errors.insert("gateway_url".to_owned(), message);
     }
+
     let model = field_text(values, "model");
     if model.is_empty() {
-        errors.insert("model".to_owned(), "Model is required".to_owned());
+        errors.insert("model".to_owned(), "Model name is required".to_owned());
     }
+
     let timeout_text = field_text(values, "timeout_seconds");
     let timeout_seconds = if timeout_text.is_empty() {
-        Some(DEFAULT_TIMEOUT_SECS)
+        DEFAULT_TIMEOUT_SECS
     } else {
         match timeout_text.parse::<u64>() {
-            Ok(secs) if (5..=300).contains(&secs) => Some(secs),
+            Ok(secs) if (5..=300).contains(&secs) => secs,
             _ => {
                 errors.insert(
                     "timeout_seconds".to_owned(),
-                    "Enter a timeout between 5 and 300 seconds".to_owned(),
+                    "Enter an integer between 5 and 300".to_owned(),
                 );
-                None
+                DEFAULT_TIMEOUT_SECS
             }
         }
     };
 
-    let raw_key = raw_field_text(values, "api_key");
-    let has_existing_key = store.get_api_key(None).ok().flatten().is_some();
-    let clearing_key = !raw_key.is_empty() && raw_key.trim().is_empty();
-    let new_key = if clearing_key {
-        Some(None)
-    } else if !raw_key.is_empty() {
-        Some(Some(raw_key.trim().to_owned()))
+    let raw_key = values
+        .get("api_key")
+        .map(FieldValue::as_text)
+        .unwrap_or_default();
+    let entered_key = raw_key.trim();
+    let existing_key = edit_id.and_then(|id| store.get_profile_api_key(id).ok().flatten());
+    let api_key = if !entered_key.is_empty() {
+        Some(entered_key.to_owned())
+    } else if raw_key.is_empty() {
+        existing_key
     } else {
         None
     };
-    let effective_has_key = match &new_key {
-        Some(Some(_)) => true,
-        Some(None) => false,
-        None => has_existing_key,
-    };
-    if !effective_has_key && !is_local_gateway(&gateway_url) {
+
+    if api_key.is_none() && !is_local_gateway(&gateway_url) {
         errors.insert(
             "api_key".to_owned(),
             "API Key is required for remote gateways".to_owned(),
@@ -255,56 +382,169 @@ fn submit_plugin_form(store: &ConfigStore, values: &FormValues) -> FormOutcome {
     }
 
     if !errors.is_empty() {
-        return FormOutcome {
-            outcome: ActionOutcome::KeepOpen,
-            errors,
+        return Err(errors);
+    }
+
+    let id = edit_id.map_or_else(|| config.unique_id(&name), str::to_owned);
+    Ok(ParsedProfileForm {
+        profile: ProviderProfile {
+            id,
+            name,
+            protocol: protocol.unwrap_or(Protocol::OpenAiChat),
+            gateway_url,
+            model,
+            timeout_seconds,
+        },
+        api_key,
+        test_before_save: field_bool(values, "test_before_save", true),
+    })
+}
+
+fn submit_profile_form(
+    store: &ConfigStore,
+    edit_id: Option<&str>,
+    values: &FormValues,
+) -> SubmitResult {
+    let mut config = match store.load() {
+        Ok(config) => config,
+        Err(error) => {
+            return SubmitResult {
+                outcome: FormOutcome::error("", error),
+                notice: None,
+            };
+        }
+    };
+    let parsed = match parse_profile_form(store, &config, edit_id, values) {
+        Ok(parsed) => parsed,
+        Err(errors) => {
+            return SubmitResult {
+                outcome: FormOutcome {
+                    outcome: ActionOutcome::KeepOpen,
+                    errors,
+                },
+                notice: None,
+            };
+        }
+    };
+
+    let mut test_reply = None;
+    if parsed.test_before_save {
+        let candidate = ResolvedConfig {
+            profile_id: parsed.profile.id.clone(),
+            profile_name: parsed.profile.name.clone(),
+            protocol: parsed.profile.protocol,
+            gateway_url: parsed.profile.gateway_url.clone(),
+            model: parsed.profile.model.clone(),
+            api_key: parsed.api_key.clone(),
+            timeout_seconds: parsed.profile.timeout_seconds,
+            temperature: None,
+            max_tokens: None,
+            overridden: false,
+        };
+        match client::test_connection(&candidate) {
+            Ok(reply) => test_reply = Some(reply),
+            Err(error) => {
+                return SubmitResult {
+                    outcome: FormOutcome::error(
+                        "",
+                        format!("Test failed: {error} (fix fields or uncheck “Test before save”)"),
+                    ),
+                    notice: None,
+                };
+            }
+        }
+    }
+
+    let profile_id = parsed.profile.id.clone();
+    let name = parsed.profile.name.clone();
+    if let Some(slot) = config.profiles.iter_mut().find(|p| p.id == profile_id) {
+        *slot = parsed.profile;
+    } else {
+        config.profiles.push(parsed.profile);
+    }
+    if config.default_profile().is_none() {
+        config.default_profile = Some(profile_id.clone());
+    }
+
+    if let Err(error) = store.set_profile_api_key(&profile_id, parsed.api_key.as_deref()) {
+        return SubmitResult {
+            outcome: FormOutcome::error("api_key", error),
+            notice: None,
+        };
+    }
+    if let Err(error) = store.save(&config) {
+        return SubmitResult {
+            outcome: FormOutcome::error("", error),
+            notice: None,
         };
     }
 
-    let mut config = store.load().unwrap_or_default();
-    config.provider.protocol = protocol;
-    config.provider.gateway_url = gateway_url;
-    config.provider.model = model;
-    config.provider.timeout_seconds = timeout_seconds;
-
-    if let Some(update) = new_key
-        && let Err(error) = store.set_api_key(None, update.as_deref())
-    {
-        return FormOutcome::error("api_key", error);
+    let notice = match test_reply {
+        Some(reply) if !reply.is_empty() => format!("Tested & saved “{name}”: {reply}"),
+        Some(_) => format!("Tested & saved “{name}”"),
+        None => format!("Saved provider profile “{name}”"),
+    };
+    SubmitResult {
+        outcome: FormOutcome::done(ActionOutcome::Refresh),
+        notice: Some(notice),
     }
-    if let Err(error) = store.save(&config) {
-        return FormOutcome::error("", error);
-    }
-    FormOutcome::done(ActionOutcome::Refresh)
 }
 
-fn submit_command_form(store: &ConfigStore, command: &str, values: &FormValues) -> FormOutcome {
+fn submit_default_profile_form(store: &ConfigStore, values: &FormValues) -> SubmitResult {
+    let profile_id = field_text(values, "profile");
+    if profile_id.is_empty() {
+        return SubmitResult {
+            outcome: FormOutcome::error("profile", "Select a default provider profile"),
+            notice: None,
+        };
+    }
+    match store.set_default_profile(&profile_id) {
+        Ok(name) => SubmitResult {
+            outcome: FormOutcome::done(ActionOutcome::Refresh),
+            notice: Some(format!("Default AI provider set to “{name}”")),
+        },
+        Err(error) => SubmitResult {
+            outcome: FormOutcome::error("profile", error),
+            notice: None,
+        },
+    }
+}
+
+fn submit_command_override_form(
+    store: &ConfigStore,
+    command: &str,
+    values: &FormValues,
+) -> SubmitResult {
     let mut errors = BTreeMap::new();
-    let protocol_str = field_text(values, "protocol");
-    let protocol = if protocol_str.is_empty() || protocol_str == INHERIT_VALUE {
+    let mut config = match store.load() {
+        Ok(config) => config,
+        Err(error) => {
+            return SubmitResult {
+                outcome: FormOutcome::error("", error),
+                notice: None,
+            };
+        }
+    };
+
+    let selected = field_text(values, "profile");
+    let profile_id = if selected.is_empty() || selected == INHERIT_VALUE {
         None
-    } else if let Some(p) = Protocol::parse(&protocol_str) {
-        Some(p)
+    } else if config.find_profile(&selected).is_some() {
+        Some(selected)
     } else {
         errors.insert(
-            "protocol".to_owned(),
-            "Choose a supported protocol".to_owned(),
+            "profile".to_owned(),
+            "Choose one of the plugin-configured provider profiles".to_owned(),
         );
         None
     };
-    let gateway_url = field_text(values, "gateway_url");
-    if !gateway_url.is_empty()
-        && let Err(message) = validate_gateway_url(&gateway_url)
-    {
-        errors.insert("gateway_url".to_owned(), message);
-    }
-    let model = field_text(values, "model");
+
     let temp_text = field_text(values, "temperature");
     let temperature = if temp_text.is_empty() {
         None
     } else {
         match temp_text.parse::<f32>() {
-            Ok(value) if value.is_finite() && (0.0..=2.0).contains(&value) => Some(value),
+            Ok(t) if (0.0..=2.0).contains(&t) => Some(t),
             _ => {
                 errors.insert(
                     "temperature".to_owned(),
@@ -314,16 +554,17 @@ fn submit_command_form(store: &ConfigStore, command: &str, values: &FormValues) 
             }
         }
     };
+
     let max_text = field_text(values, "max_tokens");
     let max_tokens = if max_text.is_empty() {
         None
     } else {
         match max_text.parse::<u32>() {
-            Ok(value) if (64..=65_536).contains(&value) => Some(value),
+            Ok(n) if n > 0 => Some(n),
             _ => {
                 errors.insert(
                     "max_tokens".to_owned(),
-                    "Enter an integer between 64 and 65536".to_owned(),
+                    "Enter a positive integer".to_owned(),
                 );
                 None
             }
@@ -331,47 +572,38 @@ fn submit_command_form(store: &ConfigStore, command: &str, values: &FormValues) 
     };
 
     if !errors.is_empty() {
-        return FormOutcome {
-            outcome: ActionOutcome::KeepOpen,
-            errors,
+        return SubmitResult {
+            outcome: FormOutcome {
+                outcome: ActionOutcome::KeepOpen,
+                errors,
+            },
+            notice: None,
         };
     }
 
-    let raw_key = raw_field_text(values, "api_key");
-    if !raw_key.is_empty() {
-        let update = (!raw_key.trim().is_empty()).then_some(raw_key.trim());
-        if let Err(error) = store.set_api_key(Some(command), update) {
-            return FormOutcome::error("api_key", error);
-        }
-    }
+    let profile_name = profile_id
+        .as_deref()
+        .and_then(|id| config.find_profile(id))
+        .map(|p| p.name.clone());
 
-    let mut config = store.load().unwrap_or_default();
-    let entry = CommandOverrideConfig {
-        protocol,
-        gateway_url,
-        model,
-        temperature,
-        max_tokens,
-    };
-    if entry.is_empty() {
-        config.commands.remove(command);
-    } else {
-        config.commands.insert(command.to_owned(), entry);
-    }
+    let entry = config.commands.entry(command.to_owned()).or_default();
+    entry.profile = profile_id;
+    entry.temperature = temperature;
+    entry.max_tokens = max_tokens;
+
     if let Err(error) = store.save(&config) {
-        return FormOutcome::error("", error);
+        return SubmitResult {
+            outcome: FormOutcome::error("", error),
+            notice: None,
+        };
     }
-    FormOutcome::done(ActionOutcome::Refresh)
-}
 
-fn field_text(values: &FormValues, id: &str) -> String {
-    raw_field_text(values, id).trim().to_owned()
-}
-
-fn raw_field_text(values: &FormValues, id: &str) -> String {
-    values
-        .get(id)
-        .map(FieldValue::as_text)
-        .unwrap_or_default()
-        .to_owned()
+    let notice = match profile_name {
+        Some(name) => format!("Switched to “{name}”"),
+        None => "Switched back to plugin default provider".to_owned(),
+    };
+    SubmitResult {
+        outcome: FormOutcome::done(ActionOutcome::Refresh),
+        notice: Some(notice),
+    }
 }
