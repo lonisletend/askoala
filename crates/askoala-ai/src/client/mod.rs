@@ -126,8 +126,27 @@ pub fn stream(
         return;
     }
 
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.contains("text/html") {
+        on_event(StreamEvent::Error(format!(
+            "Gateway returned an HTML page from {} — check Gateway URL (e.g. include /v1)",
+            wire.url
+        )));
+        return;
+    }
+    if content_type.contains("application/json") {
+        handle_json_response(config.protocol, &wire.url, response, &mut on_event);
+        return;
+    }
+
     let reader = BufReader::new(response.into_body().into_reader());
     let mut stream_error: Option<String> = None;
+    let mut got_delta = false;
     let read_result = sse::read_sse(reader, cancel, |event| {
         if event.data.trim() == "[DONE]" {
             return false;
@@ -135,6 +154,7 @@ pub fn stream(
         match parse_sse_event(config.protocol, event.event.as_deref(), &event.data) {
             ParsedEvent::Delta(text) => {
                 if !text.is_empty() {
+                    got_delta = true;
                     on_event(StreamEvent::Delta(text));
                 }
                 true
@@ -155,9 +175,48 @@ pub fn stream(
         on_event(StreamEvent::Error(error));
     } else if let Err(error) = read_result {
         on_event(StreamEvent::Error(format!("Stream interrupted: {error}")));
+    } else if !got_delta {
+        on_event(StreamEvent::Error(format!(
+            "Empty response from {} — check Gateway URL, protocol and model name",
+            wire.url
+        )));
     } else {
         on_event(StreamEvent::Done);
     }
+}
+
+fn handle_json_response(
+    protocol: Protocol,
+    url: &str,
+    response: ureq::http::Response<ureq::Body>,
+    on_event: &mut impl FnMut(StreamEvent),
+) {
+    let mut body = String::new();
+    let _ = response
+        .into_body()
+        .into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_string(&mut body);
+    let Ok(json) = serde_json::from_str::<Value>(&body) else {
+        on_event(StreamEvent::Error(format!(
+            "Invalid JSON response from {url}"
+        )));
+        return;
+    };
+    if let Some(err) = extract_json_error(&json) {
+        on_event(StreamEvent::Error(err));
+        return;
+    }
+    if let Some(text) = extract_non_stream_text(protocol, &json)
+        && !text.is_empty()
+    {
+        on_event(StreamEvent::Delta(text));
+        on_event(StreamEvent::Done);
+        return;
+    }
+    on_event(StreamEvent::Error(format!(
+        "JSON response from {url} contained no text — check protocol and model name"
+    )));
 }
 
 /// Sends a minimal prompt to verify connectivity, credentials and model name.
@@ -170,7 +229,7 @@ pub fn test_connection(config: &ResolvedConfig) -> Result<String, String> {
         system: None,
         messages: vec![Message::user("Reply with OK.")],
         temperature: Some(0.0),
-        max_tokens: Some(16),
+        max_tokens: Some(64),
     };
     let cancel = AtomicBool::new(false);
     let mut output = String::new();
@@ -186,8 +245,28 @@ pub fn test_connection(config: &ResolvedConfig) -> Result<String, String> {
     Ok(output.trim().to_owned())
 }
 
+fn has_url_path(url: &str) -> bool {
+    let after_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    after_scheme.contains('/')
+}
+
+fn endpoint_url(base: &str, default_prefix: &str, suffix: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.ends_with(suffix) {
+        return trimmed.to_owned();
+    }
+    if has_url_path(trimmed) {
+        format!("{trimmed}{suffix}")
+    } else {
+        format!("{trimmed}{default_prefix}{suffix}")
+    }
+}
+
 fn build_wire_request(config: &ResolvedConfig, request: &LlmRequest) -> WireRequest {
-    let base = config.gateway_url.trim_end_matches('/');
+    let base = config.gateway_url.trim().trim_end_matches('/');
     let temperature = request.temperature.or(config.temperature);
     let max_tokens = request.max_tokens.or(config.max_tokens);
 
@@ -244,7 +323,7 @@ fn build_openai_chat(
         body["max_tokens"] = json!(max);
     }
     WireRequest {
-        url: format!("{base}/chat/completions"),
+        url: endpoint_url(base, "/v1", "/chat/completions"),
         headers,
         body: body.to_string(),
     }
@@ -276,7 +355,7 @@ fn build_openai_responses(
         body["max_output_tokens"] = json!(max);
     }
     WireRequest {
-        url: format!("{base}/responses"),
+        url: endpoint_url(base, "/v1", "/responses"),
         headers,
         body: body.to_string(),
     }
@@ -307,7 +386,7 @@ fn build_anthropic(
         body["temperature"] = json!(temp);
     }
     WireRequest {
-        url: format!("{base}/messages"),
+        url: endpoint_url(base, "/v1", "/messages"),
         headers,
         body: body.to_string(),
     }
@@ -354,11 +433,14 @@ fn build_gemini(
     if !gen_cfg.is_empty() {
         body["generationConfig"] = Value::Object(gen_cfg);
     }
+    let url = if base.contains(":streamGenerateContent") || base.contains(":generateContent") {
+        base.to_owned()
+    } else {
+        let suffix = format!("/models/{}:streamGenerateContent?alt=sse", config.model);
+        endpoint_url(base, "/v1beta", &suffix)
+    };
     WireRequest {
-        url: format!(
-            "{base}/models/{}:streamGenerateContent?alt=sse",
-            config.model
-        ),
+        url,
         headers,
         body: body.to_string(),
     }
@@ -382,9 +464,9 @@ fn parse_sse_event(protocol: Protocol, event_name: Option<&str>, data: &str) -> 
         Protocol::OpenAiChat => {
             let text = json
                 .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str);
+                .and_then(extract_text_value);
             match text {
-                Some(delta) if !delta.is_empty() => ParsedEvent::Delta(delta.to_owned()),
+                Some(delta) if !delta.is_empty() => ParsedEvent::Delta(delta),
                 _ => ParsedEvent::Ignore,
             }
         }
@@ -439,6 +521,73 @@ fn parse_sse_event(protocol: Protocol, event_name: Option<&str>, data: &str) -> 
             } else {
                 ParsedEvent::Delta(combined)
             }
+        }
+    }
+}
+
+fn extract_text_value(value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return Some(s.to_owned());
+    }
+    let parts = value.as_array()?;
+    let mut combined = String::new();
+    for part in parts {
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            combined.push_str(text);
+        }
+    }
+    (!combined.is_empty()).then_some(combined)
+}
+
+fn extract_non_stream_text(protocol: Protocol, json: &Value) -> Option<String> {
+    match protocol {
+        Protocol::OpenAiChat => json
+            .pointer("/choices/0/message/content")
+            .and_then(extract_text_value)
+            .or_else(|| {
+                json.pointer("/choices/0/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
+        Protocol::OpenAiResponses => json
+            .get("output_text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                let output = json.get("output")?.as_array()?;
+                let mut combined = String::new();
+                for item in output {
+                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                        for part in content {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                combined.push_str(text);
+                            }
+                        }
+                    }
+                }
+                (!combined.is_empty()).then_some(combined)
+            }),
+        Protocol::AnthropicMessages => {
+            let content = json.get("content")?.as_array()?;
+            let mut combined = String::new();
+            for block in content {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                {
+                    combined.push_str(text);
+                }
+            }
+            (!combined.is_empty()).then_some(combined)
+        }
+        Protocol::GoogleGemini => {
+            let parts = json.pointer("/candidates/0/content/parts")?.as_array()?;
+            let mut combined = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    combined.push_str(text);
+                }
+            }
+            (!combined.is_empty()).then_some(combined)
         }
     }
 }
@@ -587,5 +736,112 @@ mod tests {
             ),
             "Gemini"
         );
+    }
+
+    #[test]
+    fn normalizes_gateway_urls_with_or_without_version_prefix() {
+        assert_eq!(
+            super::endpoint_url("https://www.micuapi.ai", "/v1", "/chat/completions"),
+            "https://www.micuapi.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            super::endpoint_url("https://www.micuapi.ai/", "/v1", "/chat/completions"),
+            "https://www.micuapi.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            super::endpoint_url("https://www.micuapi.ai/v1", "/v1", "/chat/completions"),
+            "https://www.micuapi.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            super::endpoint_url(
+                "https://www.micuapi.ai/v1/chat/completions",
+                "/v1",
+                "/chat/completions"
+            ),
+            "https://www.micuapi.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            super::endpoint_url("https://openrouter.ai/api/v1", "/v1", "/chat/completions"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            super::endpoint_url(
+                "https://generativelanguage.googleapis.com",
+                "/v1beta",
+                "/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn rejects_html_responses_and_supports_json_fallback() {
+        fn run_custom(content_type: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = socket.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes());
+                let _ = socket.flush();
+            });
+            format!("http://{addr}/v1")
+        }
+
+        let req = LlmRequest {
+            system: None,
+            messages: vec![Message::user("hi")],
+            temperature: None,
+            max_tokens: None,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // HTML 200 should surface a clear error instead of empty success.
+        let html_cfg = ResolvedConfig {
+            protocol: Protocol::OpenAiChat,
+            gateway_url: run_custom("text/html; charset=utf-8", "<!doctype html><html></html>"),
+            model: "m".to_owned(),
+            api_key: None,
+            timeout_seconds: 10,
+            temperature: None,
+            max_tokens: None,
+            overridden: false,
+        };
+        let mut html_err = None;
+        stream(&html_cfg, &req, &cancel, |event| {
+            if let StreamEvent::Error(e) = event {
+                html_err = Some(e);
+            }
+        });
+        assert!(html_err.as_deref().is_some_and(|e| e.contains("HTML")));
+
+        // Non-streaming application/json response should still display text.
+        let json_cfg = ResolvedConfig {
+            protocol: Protocol::OpenAiChat,
+            gateway_url: run_custom(
+                "application/json",
+                r#"{"choices":[{"message":{"role":"assistant","content":"Non-stream OK"}}]}"#,
+            ),
+            model: "m".to_owned(),
+            api_key: None,
+            timeout_seconds: 10,
+            temperature: None,
+            max_tokens: None,
+            overridden: false,
+        };
+        let mut out = String::new();
+        let mut done = false;
+        stream(&json_cfg, &req, &cancel, |event| match event {
+            StreamEvent::Delta(d) => out.push_str(&d),
+            StreamEvent::Done => done = true,
+            StreamEvent::Error(e) => panic!("unexpected error: {e}"),
+        });
+        assert!(done);
+        assert_eq!(out, "Non-stream OK");
     }
 }
