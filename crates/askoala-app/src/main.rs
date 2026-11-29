@@ -6,6 +6,7 @@ mod host_services;
 mod plugins;
 mod settings;
 mod themes;
+mod updater;
 
 use std::{
     cell::RefCell,
@@ -70,6 +71,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             doctor::export(&path).map(|()| ExitCode::SUCCESS)
         }
         Operation::Plugin(command) => plugins::run(command).map(|()| ExitCode::SUCCESS),
+        Operation::Update { check } => run_update(check),
         Operation::Request(request) => {
             let response = dbus::send_request_with_activation(&request)?;
             if response.accepted {
@@ -78,6 +80,49 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 eprintln!("askoala: {}", response.message);
                 Ok(ExitCode::from(EXIT_REQUEST_REJECTED))
             }
+        }
+    }
+}
+
+fn run_update(check_only: bool) -> Result<ExitCode> {
+    let paths = AppPaths::discover().context("failed to initialize XDG paths")?;
+    let monitor = updater::UpdateMonitor::new(paths);
+    let outcome = monitor.check_now().map_err(anyhow::Error::msg)?;
+    match outcome {
+        updater::CheckOutcome::UpToDate => {
+            println!("Askoala v{} is up to date.", updater::CURRENT_VERSION);
+            Ok(ExitCode::SUCCESS)
+        }
+        updater::CheckOutcome::NoReleases => {
+            println!(
+                "No published GitHub Releases yet (installed v{}).",
+                updater::CURRENT_VERSION
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        updater::CheckOutcome::Available(release) => {
+            println!(
+                "Update available: {} (installed v{})",
+                release.tag,
+                updater::CURRENT_VERSION
+            );
+            println!("Release page: {}", release.html_url);
+            if check_only {
+                return Ok(ExitCode::SUCCESS);
+            }
+            if updater::detect_install_kind() == updater::InstallKind::SystemPackage {
+                if let Some(rpm_url) = &release.rpm_url {
+                    println!("RPM package: {rpm_url}");
+                }
+                println!(
+                    "System package detected; download the RPM above or upgrade with `sudo dnf upgrade`."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!("Downloading and verifying {}…", release.tag);
+            let message = updater::install_release(&release, true).map_err(anyhow::Error::msg)?;
+            println!("{message}");
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -122,6 +167,8 @@ fn run_daemon() -> Result<ExitCode> {
     };
 
     let (broker, mut events) = CommandBroker::new();
+    let updater = Arc::new(updater::UpdateMonitor::new(paths.clone()));
+    updater.spawn_background_check(config.updates.auto_check);
     let redraw = broker.clone();
     let theme_state = themes::ThemeState::new(&paths, &config.appearance.theme, move || {
         redraw.notify(DaemonEvent::ThemeChanged);
@@ -141,6 +188,7 @@ fn run_daemon() -> Result<ExitCode> {
                 let events = broker.clone();
                 Arc::new(settings::SettingsProvider::new(
                     &paths,
+                    Arc::clone(&updater),
                     Arc::new(move |event| {
                         events.notify(match event {
                             settings::SettingsEvent::ConfigChanged => DaemonEvent::ConfigChanged,
@@ -171,6 +219,7 @@ fn run_daemon() -> Result<ExitCode> {
             catalog,
             clipboard,
             theme_state,
+            updater,
             paths,
         )));
         Daemon::attach_extension(&daemon, cx);
@@ -218,6 +267,7 @@ struct Daemon {
     /// Receives copies from the extension; `None` when recording is off.
     clipboard: Option<ClipboardWatch>,
     themes: Arc<themes::ThemeState>,
+    updater: Arc<updater::UpdateMonitor>,
     paths: AppPaths,
     /// Modification time of `config.toml` when it was last applied.
     config_modified: Option<std::time::SystemTime>,
@@ -244,6 +294,7 @@ impl Daemon {
         catalog: Arc<Catalog>,
         clipboard: Option<ClipboardWatch>,
         themes: Arc<themes::ThemeState>,
+        updater: Arc<updater::UpdateMonitor>,
         paths: AppPaths,
     ) -> Self {
         Self {
@@ -255,6 +306,7 @@ impl Daemon {
             catalog,
             clipboard,
             themes,
+            updater,
             config_modified: config_modified(&paths),
             paths,
         }
@@ -398,6 +450,9 @@ impl Daemon {
                 .catalog
                 .clip_stack()
                 .set_config(plugins::clip_config(&config.clipboard));
+            state
+                .updater
+                .spawn_background_check(config.updates.auto_check);
             (
                 changed,
                 state.window.as_ref().map(|window| window.handle),
@@ -434,6 +489,8 @@ impl Daemon {
                 "config.toml is invalid, using defaults; run askoala doctor".to_owned()
             } else if let Some(error) = daemon.themes.error() {
                 format!("Theme problem, using a fallback: {error}")
+            } else if let Some(release) = daemon.updater.available() {
+                format!("Update available: {} — open Settings", release.tag)
             } else if daemon.options.supervised {
                 "GNOME extension supervised".to_owned()
             } else {

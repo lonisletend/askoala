@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-fedora:
+    runs-on: ubuntu-latest
+    container: fedora:42
+    steps:
+      - name: Install build and packaging dependencies
+        run: |
+          dnf install -y \
+            bash binutils clang cmake curl findutils gcc gcc-c++ git gjs \
+            gnome-shell libxkbcommon-devel libxkbcommon-x11-devel \
+            mesa-libEGL-devel pkgconf-pkg-config rpm-build tar unzip \
+            wayland-devel zip
+
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "Tag version:   $TAG_VER"
+          echo "Cargo version: $CARGO_VER"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "Error: git tag v$TAG_VER does not match Cargo.toml version $CARGO_VER" >&2
+            exit 1
+          fi
+
+      - name: Install Rust 1.92
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain 1.92.0 \
+            --component clippy,rustfmt
+          printf '%s\n' "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Format, Clippy, Tests and Extension Checks
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo test --workspace --all-features
+          extensions/gnome/check
+          bash -n packaging/install-dev packaging/release.sh packaging/install.sh packaging/uninstall.sh
+
+      - name: Build release artifacts (tar.gz, RPM, GNOME extension, SHA256SUMS)
+        run: packaging/release.sh --with-rpm
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: askoala-release-linux-x86_64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.rpm
+            dist/*.shell-extension.zip
+            dist/SHA256SUMS

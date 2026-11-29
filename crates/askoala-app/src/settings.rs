@@ -19,9 +19,15 @@ use askoala_core::{
 use askoala_platform_linux::hotkey;
 use tracing::info;
 
+use crate::updater::{
+    self, CURRENT_VERSION, CheckOutcome, InstallKind, REPO_RELEASES_URL, UpdateMonitor,
+    UpdateStatus,
+};
+
 pub(crate) const COMMAND_ID: &str = "settings";
 const HOTKEY_ID: &str = "hotkey";
 const TRANSLATE_HOTKEY_ID: &str = "translate_hotkey";
+const UPDATE_ID: &str = "about:update";
 const RESTART_ID: &str = "restart";
 const FORM_PREFIX: &str = "setting:";
 
@@ -41,6 +47,7 @@ pub(crate) struct SettingsProvider {
     toggle_command: String,
     /// Command the translate-selection global shortcut runs.
     translate_command: String,
+    updater: Arc<UpdateMonitor>,
     notify: Notify,
     notice: Mutex<Option<String>>,
     /// Restart-only settings changed since the daemon started.
@@ -48,7 +55,7 @@ pub(crate) struct SettingsProvider {
 }
 
 impl SettingsProvider {
-    pub(crate) fn new(paths: &AppPaths, notify: Notify) -> Self {
+    pub(crate) fn new(paths: &AppPaths, updater: Arc<UpdateMonitor>, notify: Notify) -> Self {
         let executable = std::env::current_exe()
             .ok()
             .filter(|path| !path.as_os_str().is_empty())
@@ -60,6 +67,7 @@ impl SettingsProvider {
                 "{} --toggle --plugin ai.translate --selection",
                 executable.display()
             ),
+            updater,
             notify,
             notice: Mutex::default(),
             pending_restart: Mutex::new(false),
@@ -336,32 +344,129 @@ impl SettingsProvider {
         }
     }
 
-    fn about_items(&self) -> Vec<ListItem> {
-        let config_path = self.paths.config_file();
-        let mut items = vec![ListItem {
-            id: "about:config".to_owned(),
-            title: "Configuration File".to_owned(),
-            subtitle: Some(config_path.display().to_string()),
-            icon: Some(Icon::Glyph("ⓘ".to_owned())),
-            accessories: vec![format!("Askoala {}", env!("CARGO_PKG_VERSION"))],
+    fn update_item(&self) -> ListItem {
+        let install_kind = updater::detect_install_kind();
+        let install_label = match install_kind {
+            InstallKind::UserLocal => "User install (~/.local/bin)",
+            InstallKind::SystemPackage => "System package (RPM / dnf)",
+        };
+        let status = self.updater.status();
+        let (subtitle, accessory, body, mut actions) = match status {
+            UpdateStatus::Available { release, .. } => {
+                let mut actions = Vec::new();
+                if install_kind == InstallKind::UserLocal
+                    && release.tarball_url.is_some()
+                    && release.checksums_url.is_some()
+                {
+                    actions.push(Action::provider(
+                        "install-update",
+                        format!("Install Update {}", release.tag),
+                    ));
+                }
+                actions.push(Action::provider("open-releases", "Open Release Page"));
+                actions.push(Action::provider("check-updates", "Check Now"));
+                let notes = if release.notes.is_empty() {
+                    format!("Version {} is available on GitHub Releases.", release.tag)
+                } else {
+                    release.notes
+                };
+                (
+                    format!(
+                        "New version {} available (current v{CURRENT_VERSION})",
+                        release.tag
+                    ),
+                    format!("{} available", release.tag),
+                    notes,
+                    actions,
+                )
+            }
+            UpdateStatus::UpToDate { .. } => (
+                format!("Up to date (v{CURRENT_VERSION})"),
+                "Up to date".to_owned(),
+                "You are running the latest published release of Askoala.".to_owned(),
+                vec![
+                    Action::provider("check-updates", "Check Now"),
+                    Action::provider("open-releases", "Open Releases Page"),
+                ],
+            ),
+            UpdateStatus::NoReleases { .. } => (
+                format!("No published releases yet (v{CURRENT_VERSION})"),
+                format!("v{CURRENT_VERSION}"),
+                "No official GitHub Releases have been published yet.".to_owned(),
+                vec![
+                    Action::provider("check-updates", "Check Now"),
+                    Action::provider("open-releases", "Open Releases Page"),
+                ],
+            ),
+            UpdateStatus::Failed { message } => (
+                "Last update check failed".to_owned(),
+                "Check failed".to_owned(),
+                format!("Could not reach GitHub Releases:\n\n{message}"),
+                vec![
+                    Action::provider("check-updates", "Retry Check"),
+                    Action::provider("open-releases", "Open Releases Page"),
+                ],
+            ),
+            UpdateStatus::Idle => (
+                format!("Current version v{CURRENT_VERSION}"),
+                format!("v{CURRENT_VERSION}"),
+                "Check GitHub Releases for a newer version of Askoala.".to_owned(),
+                vec![
+                    Action::provider("check-updates", "Check Now"),
+                    Action::provider("open-releases", "Open Releases Page"),
+                ],
+            ),
+        };
+        actions.push(Action::copy("askoala update"));
+        ListItem {
+            id: UPDATE_ID.to_owned(),
+            title: "Check for Updates".to_owned(),
+            subtitle: Some(subtitle),
+            icon: Some(Icon::Glyph("↑".to_owned())),
+            accessories: vec![accessory],
             detail: Some(Detail {
                 image: None,
-                body: "Every setting here is stored in this file. Edits by hand apply the next \
-                       time Askoala opens."
-                    .to_owned(),
+                body,
                 metadata: vec![
-                    ("Version".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
-                    (
-                        "Diagnostics".to_owned(),
-                        "askoala doctor --export report.md".to_owned(),
-                    ),
+                    ("Installed".to_owned(), format!("v{CURRENT_VERSION}")),
+                    ("Install Type".to_owned(), install_label.to_owned()),
+                    ("CLI".to_owned(), "askoala update".to_owned()),
                 ],
             }),
-            actions: vec![
-                Action::provider("open-config", "Edit config.toml"),
-                Action::copy(config_path.display().to_string()),
-            ],
-        }];
+            actions,
+        }
+    }
+
+    fn about_items(&self) -> Vec<ListItem> {
+        let config_path = self.paths.config_file();
+        let mut items = vec![
+            self.update_item(),
+            ListItem {
+                id: "about:config".to_owned(),
+                title: "Configuration File".to_owned(),
+                subtitle: Some(config_path.display().to_string()),
+                icon: Some(Icon::Glyph("ⓘ".to_owned())),
+                accessories: vec![format!("Askoala {CURRENT_VERSION}")],
+                detail: Some(Detail {
+                    image: None,
+                    body:
+                        "Every setting here is stored in this file. Edits by hand apply the next \
+                           time Askoala opens."
+                            .to_owned(),
+                    metadata: vec![
+                        ("Version".to_owned(), CURRENT_VERSION.to_owned()),
+                        (
+                            "Diagnostics".to_owned(),
+                            "askoala doctor --export report.md".to_owned(),
+                        ),
+                    ],
+                }),
+                actions: vec![
+                    Action::provider("open-config", "Edit config.toml"),
+                    Action::copy(config_path.display().to_string()),
+                ],
+            },
+        ];
         let pending = self.pending_restart.lock().is_ok_and(|pending| *pending);
         items.push(ListItem {
             id: RESTART_ID.to_owned(),
@@ -455,6 +560,55 @@ impl Provider for SettingsProvider {
                     Ok(()) => ActionOutcome::CloseWindow,
                     Err(error) => {
                         self.set_notice(format!("Cannot open the file: {error}"));
+                        ActionOutcome::Refresh
+                    }
+                };
+            }
+            "check-updates" => {
+                match self.updater.check_now() {
+                    Ok(CheckOutcome::Available(release)) => {
+                        self.set_notice(format!(
+                            "Update available: {} (current v{CURRENT_VERSION})",
+                            release.tag
+                        ));
+                    }
+                    Ok(CheckOutcome::UpToDate) => {
+                        self.set_notice(format!("Askoala v{CURRENT_VERSION} is up to date"));
+                    }
+                    Ok(CheckOutcome::NoReleases) => {
+                        self.set_notice("No published GitHub Releases yet");
+                    }
+                    Err(error) => {
+                        self.set_notice(format!("Update check failed: {error}"));
+                    }
+                }
+                return ActionOutcome::Refresh;
+            }
+            "install-update" => {
+                let Some(release) = self.updater.available() else {
+                    self.set_notice("No update is currently available");
+                    return ActionOutcome::Refresh;
+                };
+                return match updater::install_release(&release, false) {
+                    Ok(_) => {
+                        (self.notify)(SettingsEvent::Restart);
+                        ActionOutcome::CloseWindow
+                    }
+                    Err(error) => {
+                        self.set_notice(format!("Update failed: {error}"));
+                        ActionOutcome::Refresh
+                    }
+                };
+            }
+            "open-releases" => {
+                let url = self
+                    .updater
+                    .available()
+                    .map_or_else(|| REPO_RELEASES_URL.to_owned(), |release| release.html_url);
+                return match askoala_launch::launcher::open_uri(&url) {
+                    Ok(()) => ActionOutcome::CloseWindow,
+                    Err(error) => {
+                        self.set_notice(format!("Cannot open browser: {error}"));
                         ActionOutcome::Refresh
                     }
                 };
@@ -593,8 +747,10 @@ mod tests {
         .unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&events);
+        let updater = Arc::new(crate::updater::UpdateMonitor::new(paths.clone()));
         let provider = SettingsProvider::new(
             &paths,
+            updater,
             Arc::new(move |event| seen.lock().unwrap().push(event)),
         );
 

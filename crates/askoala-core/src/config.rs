@@ -12,6 +12,21 @@ pub struct AppConfig {
     pub appearance: AppearanceConfig,
     pub clipboard: ClipboardConfig,
     pub plugins: PluginsConfig,
+    pub updates: UpdatesConfig,
+}
+
+/// Automatic update check settings.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Periodically check GitHub Releases for newer versions in the background.
+    pub auto_check: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { auto_check: true }
+    }
 }
 
 /// External plugin isolation and limits, see `docs/design.md` section 11.

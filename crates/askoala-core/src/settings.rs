@@ -130,6 +130,13 @@ pub static SETTINGS: &[Setting] = &[
         },
     ),
     setting(
+        "updates.auto_check",
+        Section::General,
+        "Check for Updates Automatically",
+        "Periodically check GitHub Releases in the background once per day.",
+        Kind::Bool,
+    ),
+    setting(
         "appearance.theme",
         Section::Appearance,
         "Theme",

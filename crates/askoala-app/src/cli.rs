@@ -52,6 +52,12 @@ enum Command {
         #[command(subcommand)]
         command: PluginCommand,
     },
+    /// Check for updates and optionally install the latest release.
+    Update {
+        /// Check for updates without installing.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -59,6 +65,7 @@ pub(crate) enum Operation {
     Daemon,
     Doctor { export: Option<std::path::PathBuf> },
     Plugin(PluginCommand),
+    Update { check: bool },
     Request(CommandRequest),
 }
 
@@ -83,6 +90,7 @@ impl Cli {
                 Command::Daemon => Operation::Daemon,
                 Command::Doctor { export } => Operation::Doctor { export },
                 Command::Plugin { command } => Operation::Plugin(command),
+                Command::Update { check } => Operation::Update { check },
             });
         }
 
@@ -197,5 +205,23 @@ mod tests {
             .operation()
             .unwrap_err();
         assert!(error.to_string().contains("cannot be combined"));
+    }
+
+    #[test]
+    fn parses_update_subcommand() {
+        assert_eq!(
+            Cli::try_parse_from(["askoala", "update"])
+                .unwrap()
+                .operation()
+                .unwrap(),
+            Operation::Update { check: false }
+        );
+        assert_eq!(
+            Cli::try_parse_from(["askoala", "update", "--check"])
+                .unwrap()
+                .operation()
+                .unwrap(),
+            Operation::Update { check: true }
+        );
     }
 }

@@ -42,4 +42,4 @@ jobs:
         run: extensions/gnome/check
 
       - name: Shell scripts
-        run: bash -n packaging/install-dev
+        run: bash -n packaging/install-dev packaging/release.sh packaging/install.sh packaging/uninstall.sh

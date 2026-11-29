@@ -12,3 +12,5 @@ debug/
 
 # IDE state
 .idea/
+
+/dist/
