@@ -254,9 +254,9 @@ impl Provider for AiProviders {
                 Err(error) => format!("Failed: {error}"),
             },
             "test" => match self.store.resolve_profile(profile_id).and_then(|cfg| {
-                client::test_connection(&cfg).map(|reply| (cfg.profile_name, reply))
+                client::test_connection(&cfg).map(|report| (cfg.profile_name, report))
             }) {
-                Ok((name, reply)) => format!("Connected to “{name}”: {reply}"),
+                Ok((name, report)) => report.summary(&name),
                 Err(error) => format!("Test failed: {error}"),
             },
             "use-chat" => match self

@@ -9,7 +9,7 @@ pub mod sse;
 use std::{
     io::{BufReader, Read as _},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -219,18 +219,49 @@ fn handle_json_response(
     )));
 }
 
+/// Result of [`test_connection`], including the response text and total latency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestReport {
+    pub reply: String,
+    pub elapsed: Duration,
+}
+
+impl TestReport {
+    /// Formats a concise success message containing `label`, latency, and reply.
+    #[must_use]
+    pub fn summary(&self, label: &str) -> String {
+        let latency = format_duration(self.elapsed);
+        if self.reply.is_empty() {
+            format!("Connected ({label}, {latency})")
+        } else {
+            format!("Connected ({label}, {latency}): {}", self.reply)
+        }
+    }
+}
+
+#[must_use]
+pub fn format_duration(duration: Duration) -> String {
+    let ms = duration.as_millis();
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.2}s", duration.as_secs_f64())
+    }
+}
+
 /// Sends a minimal prompt to verify connectivity, credentials and model name.
 ///
 /// # Errors
 ///
-/// Returns the provider or transport error message.
-pub fn test_connection(config: &ResolvedConfig) -> Result<String, String> {
+/// Returns the provider or transport error message including elapsed latency.
+pub fn test_connection(config: &ResolvedConfig) -> Result<TestReport, String> {
     let request = LlmRequest {
         system: None,
         messages: vec![Message::user("Reply with OK.")],
         temperature: Some(0.0),
         max_tokens: Some(64),
     };
+    let started = Instant::now();
     let cancel = AtomicBool::new(false);
     let mut output = String::new();
     let mut failure = None;
@@ -239,10 +270,14 @@ pub fn test_connection(config: &ResolvedConfig) -> Result<String, String> {
         StreamEvent::Done => {}
         StreamEvent::Error(err) => failure = Some(err),
     });
+    let elapsed = started.elapsed();
     if let Some(error) = failure {
-        return Err(error);
+        return Err(format!("{error} ({})", format_duration(elapsed)));
     }
-    Ok(output.trim().to_owned())
+    Ok(TestReport {
+        reply: output.trim().to_owned(),
+        elapsed,
+    })
 }
 
 fn has_url_path(url: &str) -> bool {

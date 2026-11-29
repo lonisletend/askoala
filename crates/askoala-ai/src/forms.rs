@@ -438,10 +438,7 @@ fn test_profile_form(
         overridden: false,
     };
     let outcome = match client::test_connection(&candidate) {
-        Ok(reply) if !reply.is_empty() => {
-            FormOutcome::notice(format!("Connected ({}): {reply}", parsed.profile.model))
-        }
-        Ok(_) => FormOutcome::notice(format!("Connected ({})", parsed.profile.model)),
+        Ok(report) => FormOutcome::notice(report.summary(&parsed.profile.model)),
         Err(error) => FormOutcome::error("", format!("Test failed: {error}")),
     };
     SubmitResult {

@@ -495,18 +495,17 @@ impl Provider for AiTranslate {
                 ActionOutcome::KeepOpen
             }
             ACTION_TEST_CONNECTION => {
-                let result = self
-                    .store
-                    .resolve(CONFIG_KEY)
-                    .and_then(|cfg| client::test_connection(&cfg).map(|reply| (cfg.model, reply)));
+                let result = self.store.resolve(CONFIG_KEY).and_then(|cfg| {
+                    client::test_connection(&cfg).map(|report| (cfg.model, report))
+                });
                 let (lock, _) = &*self.state;
                 let mut state = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match result {
-                    Ok((model, reply)) => {
+                    Ok((model, report)) => {
                         state.error = None;
-                        state.notice = Some(format!("Connected to {model}: {reply}"));
+                        state.notice = Some(report.summary(&model));
                     }
                     Err(error) => state.error = Some(format!("Connection test failed: {error}")),
                 }
