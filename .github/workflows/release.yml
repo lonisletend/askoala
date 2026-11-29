@@ -19,8 +19,8 @@ jobs:
           dnf install -y \
             bash binutils clang cmake curl findutils gcc gcc-c++ git gjs \
             gnome-shell libxkbcommon-devel libxkbcommon-x11-devel \
-            mesa-libEGL-devel pkgconf-pkg-config rpm-build tar unzip \
-            wayland-devel zip
+            mesa-libEGL-devel pkgconf-pkg-config rpm-build systemd-rpm-macros \
+            tar unzip wayland-devel zip
 
       - uses: actions/checkout@v4
 
