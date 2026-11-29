@@ -20,6 +20,7 @@ pub(crate) enum Block {
     Heading {
         level: u8,
         text: String,
+        meta: Option<String>,
     },
     Paragraph(String),
     CodeFence {
@@ -64,7 +65,7 @@ pub(crate) fn render(source: &str) -> AnyElement {
 
 fn render_block(block: Block, is_first: bool) -> AnyElement {
     match block {
-        Block::Heading { level, text } => {
+        Block::Heading { level, text, meta } => {
             let mut el = div()
                 .w_full()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -77,7 +78,24 @@ fn render_block(block: Block, is_first: bool) -> AnyElement {
                 2 => el.text_base(),
                 _ => el.text_sm(),
             };
-            el.child(render_inline(&text)).into_any_element()
+            if let Some(meta) = meta {
+                el.flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(render_inline(&text)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(theme::tertiary())
+                            .child(meta),
+                    )
+                    .into_any_element()
+            } else {
+                el.child(render_inline(&text)).into_any_element()
+            }
         }
         Block::Paragraph(text) => div()
             .w_full()
@@ -248,10 +266,11 @@ pub(crate) fn parse_blocks(source: &str) -> Vec<Block> {
             continue;
         }
 
-        if let Some((level, text)) = parse_heading(trimmed) {
+        if let Some((level, text, meta)) = parse_heading(trimmed) {
             blocks.push(Block::Heading {
                 level,
                 text: text.to_owned(),
+                meta: meta.map(str::to_owned),
             });
             i += 1;
             continue;
@@ -330,14 +349,21 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     matches!(first, '-' | '*' | '_') && chars.iter().all(|&c| c == first)
 }
 
-fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
+fn parse_heading(trimmed: &str) -> Option<(u8, &str, Option<&str>)> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
         return None;
     }
-    let rest = trimmed[hashes..].strip_prefix(' ')?;
+    let rest = trimmed[hashes..].strip_prefix(' ')?.trim();
     let level = u8::try_from(hashes).unwrap_or(6);
-    Some((level, rest.trim()))
+    if let Some((left, comment)) = rest.rsplit_once("<!-- right:")
+        && let Some(meta) = comment.strip_suffix("-->")
+    {
+        let meta = meta.trim();
+        let meta = (!meta.is_empty()).then_some(meta);
+        return Some((level, left.trim_end(), meta));
+    }
+    Some((level, rest, None))
 }
 
 fn strip_blockquote(trimmed: &str) -> Option<&str> {
@@ -558,10 +584,12 @@ fn main() {}
                 Block::Heading {
                     level: 1,
                     text: "Title".into(),
+                    meta: None,
                 },
                 Block::Heading {
                     level: 2,
                     text: "Subtitle".into(),
+                    meta: None,
                 },
                 Block::Paragraph("Paragraph line 1\nParagraph line 2".into()),
                 Block::Quote("Quoted line 1\nQuoted line 2".into()),
@@ -629,6 +657,22 @@ fn main() {}
                 ("删除", InlineKind::Strikethrough),
                 ("链接", InlineKind::Link),
                 ("组合", InlineKind::BoldItalic),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_right_aligned_heading_metadata() {
+        let blocks = parse_blocks("### Assistant <!-- right:19:45:12 -->\nHello");
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Heading {
+                    level: 3,
+                    text: "Assistant".into(),
+                    meta: Some("19:45:12".into()),
+                },
+                Block::Paragraph("Hello".into()),
             ]
         );
     }

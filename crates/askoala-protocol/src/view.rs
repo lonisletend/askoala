@@ -117,6 +117,10 @@ pub struct DetailView {
     pub title: String,
     pub detail: Detail,
     pub actions: Vec<Action>,
+    /// Keep the detail body scrolled to the bottom whenever its text changes
+    /// (e.g. multi-turn streaming chat).
+    #[serde(default)]
+    pub auto_scroll_bottom: bool,
 }
 
 /// A form the host renders and validates the basics of (required fields);

@@ -170,6 +170,7 @@ impl Provider for About {
                     ],
                 },
                 actions: vec![Action::copy(env!("CARGO_PKG_VERSION"))],
+                auto_scroll_bottom: false,
             })),
             Status::Ready,
         );

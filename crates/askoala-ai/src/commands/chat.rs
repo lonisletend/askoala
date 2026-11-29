@@ -2,12 +2,13 @@
 //! conversation state across window toggles.
 
 use std::{
+    process::Command,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use askoala_core::{
@@ -30,11 +31,17 @@ const CHAT_SYSTEM_PROMPT: &str = "You are a helpful, concise assistant inside a 
 Use clear Markdown formatting when helpful (headings, bullet lists, and fenced code blocks). \
 Respond in the same language as the user.";
 
+#[derive(Clone)]
+struct ChatEntry {
+    message: Message,
+    timestamp: String,
+}
+
 #[derive(Default)]
 struct ChatState {
     /// Latest text in the input box (for Enter → Send).
     draft: String,
-    messages: Vec<Message>,
+    messages: Vec<ChatEntry>,
     streaming: bool,
     cancel: Option<Arc<AtomicBool>>,
     error: Option<String>,
@@ -46,6 +53,44 @@ pub struct AiChat {
     store: ConfigStore,
     paster: Option<Arc<dyn TextPaster>>,
     state: Arc<(Mutex<ChatState>, Condvar)>,
+}
+
+fn local_utc_offset_secs() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()
+            .and_then(|out| parse_tz_offset(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or(0)
+    })
+}
+
+fn parse_tz_offset(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 5 {
+        return None;
+    }
+    let sign = match trimmed.as_bytes()[0] {
+        b'+' => 1_i64,
+        b'-' => -1_i64,
+        _ => return None,
+    };
+    let hours: i64 = trimmed[1..3].parse().ok()?;
+    let minutes: i64 = trimmed[3..5].parse().ok()?;
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+fn now_timestamp() -> String {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs().cast_signed());
+    let secs = (unix + local_utc_offset_secs()).rem_euclid(86_400);
+    let hour = secs / 3600;
+    let minute = (secs % 3600) / 60;
+    let second = secs % 60;
+    format!("{hour:02}:{minute:02}:{second:02}")
 }
 
 fn apply_chat_event(
@@ -67,12 +112,20 @@ fn apply_chat_event(
     match event {
         StreamEvent::Delta(delta) => {
             if let Some(last) = state.messages.last_mut()
-                && last.role == Role::Assistant
+                && last.message.role == Role::Assistant
             {
-                last.content.push_str(&delta);
+                if last.timestamp.is_empty() {
+                    last.timestamp = now_timestamp();
+                }
+                last.message.content.push_str(&delta);
             }
         }
         StreamEvent::Done => {
+            if let Some(last) = state.messages.last_mut()
+                && last.message.role == Role::Assistant
+            {
+                last.timestamp = now_timestamp();
+            }
             state.streaming = false;
             state.cancel = None;
         }
@@ -83,7 +136,7 @@ fn apply_chat_event(
             if state
                 .messages
                 .last()
-                .is_some_and(|m| m.role == Role::Assistant && m.content.is_empty())
+                .is_some_and(|m| m.message.role == Role::Assistant && m.message.content.is_empty())
             {
                 state.messages.pop();
             }
@@ -170,8 +223,14 @@ impl AiChat {
             old.store(true, Ordering::Release);
         }
         if let Some(text) = prompt {
-            state.messages.push(Message::user(text));
-        } else if matches!(state.messages.last().map(|m| m.role), Some(Role::Assistant)) {
+            state.messages.push(ChatEntry {
+                message: Message::user(text),
+                timestamp: now_timestamp(),
+            });
+        } else if matches!(
+            state.messages.last().map(|m| m.message.role),
+            Some(Role::Assistant)
+        ) {
             state.messages.pop();
         }
         if state.messages.is_empty() {
@@ -181,8 +240,15 @@ impl AiChat {
             let drop_count = state.messages.len() - MAX_HISTORY_MESSAGES;
             state.messages.drain(..drop_count);
         }
-        let history = state.messages.clone();
-        state.messages.push(Message::assistant(String::new()));
+        let history: Vec<Message> = state
+            .messages
+            .iter()
+            .map(|entry| entry.message.clone())
+            .collect();
+        state.messages.push(ChatEntry {
+            message: Message::assistant(String::new()),
+            timestamp: String::new(),
+        });
         state.streaming = true;
         state.cancel = Some(Arc::clone(cancel));
         state.error = None;
@@ -193,51 +259,14 @@ impl AiChat {
     }
 
     fn render_view(&self, state: &ChatState) -> (View, Status) {
-        let mut body = String::new();
-        if let Some(notice) = &state.notice {
-            body.push_str("> ");
-            body.push_str(notice);
-            body.push_str("\n\n");
-        }
-        if let Some(error) = &state.error {
-            body.push_str("> **Error:** ");
-            body.push_str(error);
-            body.push_str("\n\n");
-        }
-        if state.messages.is_empty() {
-            body.push_str(
-                "Type a question above and press **Enter** to start chatting.\n\n\
-                 - Follow-up questions keep the conversation context.\n\
-                 - Press **Ctrl+K** for New Chat, Copy, Regenerate, or Model Settings.",
-            );
-        } else {
-            for (idx, msg) in state.messages.iter().enumerate() {
-                if idx > 0 {
-                    body.push_str("\n\n---\n\n");
-                }
-                match msg.role {
-                    Role::User => {
-                        body.push_str("### You\n");
-                        body.push_str(&msg.content);
-                    }
-                    Role::Assistant => {
-                        body.push_str("### Assistant\n");
-                        if msg.content.is_empty() && state.streaming {
-                            body.push_str("*Thinking…*");
-                        } else {
-                            body.push_str(&msg.content);
-                        }
-                    }
-                }
-            }
-        }
+        let body = render_chat_body(state);
 
         let last_reply = state
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == Role::Assistant && !m.content.is_empty())
-            .map(|m| m.content.clone());
+            .find(|m| m.message.role == Role::Assistant && !m.message.content.is_empty())
+            .map(|m| m.message.content.clone());
 
         let mut actions = Vec::new();
         if !state.draft.trim().is_empty() {
@@ -293,21 +322,73 @@ impl AiChat {
                     metadata,
                 },
                 actions,
+                auto_scroll_bottom: true,
             }),
             status,
         )
     }
 }
 
-fn format_conversation(messages: &[Message]) -> String {
+fn render_chat_body(state: &ChatState) -> String {
+    let mut body = String::new();
+    if let Some(notice) = &state.notice {
+        body.push_str("> ");
+        body.push_str(notice);
+        body.push_str("\n\n");
+    }
+    if let Some(error) = &state.error {
+        body.push_str("> **Error:** ");
+        body.push_str(error);
+        body.push_str("\n\n");
+    }
+    if state.messages.is_empty() {
+        body.push_str(
+            "Type a question above and press **Enter** to start chatting.\n\n\
+             - Follow-up questions keep the conversation context.\n\
+             - Press **Ctrl+K** for New Chat, Copy, Regenerate, or Model Settings.",
+        );
+        return body;
+    }
+    for (idx, entry) in state.messages.iter().enumerate() {
+        if idx > 0 {
+            body.push_str("\n\n---\n\n");
+        }
+        let heading = match entry.message.role {
+            Role::User => "### You",
+            Role::Assistant => "### Assistant",
+        };
+        body.push_str(heading);
+        if !entry.timestamp.is_empty() {
+            body.push_str(" <!-- right:");
+            body.push_str(&entry.timestamp);
+            body.push_str(" -->");
+        }
+        body.push('\n');
+        if entry.message.role == Role::Assistant
+            && entry.message.content.is_empty()
+            && state.streaming
+        {
+            body.push_str("*Thinking…*");
+        } else {
+            body.push_str(&entry.message.content);
+        }
+    }
+    body
+}
+
+fn format_conversation(messages: &[ChatEntry]) -> String {
     messages
         .iter()
-        .map(|msg| {
-            let label = match msg.role {
+        .map(|entry| {
+            let label = match entry.message.role {
                 Role::User => "You",
                 Role::Assistant => "Assistant",
             };
-            format!("{label}:\n{}", msg.content)
+            if entry.timestamp.is_empty() {
+                format!("{label}:\n{}", entry.message.content)
+            } else {
+                format!("{label} ({}):\n{}", entry.timestamp, entry.message.content)
+            }
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -451,8 +532,10 @@ impl Provider for AiChat {
                         .messages
                         .iter()
                         .rev()
-                        .find(|m| m.role == Role::Assistant && !m.content.is_empty())
-                        .map(|m| m.content.clone())
+                        .find(|m| {
+                            m.message.role == Role::Assistant && !m.message.content.is_empty()
+                        })
+                        .map(|m| m.message.content.clone())
                 };
                 if let (Some(reply), Some(paster)) = (reply, &self.paster) {
                     match paster.paste(&reply) {

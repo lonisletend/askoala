@@ -187,7 +187,17 @@ impl LauncherView {
                 let applied = view.update(cx, |view, cx| match event {
                     Incoming::Update(update) => {
                         let (query_id, done) = (update.query_id, update.status != Status::Loading);
+                        let prev_body = match view.session.view() {
+                            Some(View::Detail(detail)) => Some(detail.detail.body.clone()),
+                            _ => None,
+                        };
                         if view.session.apply(update) {
+                            if let Some(View::Detail(detail)) = view.session.view()
+                                && detail.auto_scroll_bottom
+                                && prev_body.as_deref() != Some(detail.detail.body.as_str())
+                            {
+                                view.detail_scroll.scroll_to_bottom();
+                            }
                             cx.notify();
                         }
                         if done

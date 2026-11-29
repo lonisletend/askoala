@@ -335,6 +335,7 @@ impl AiTranslate {
                     metadata,
                 },
                 actions,
+                auto_scroll_bottom: false,
             }),
             status,
         )
