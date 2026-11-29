@@ -632,6 +632,7 @@ impl Render for FormPage {
                             .pb_1()
                             .child(description)
                     }))
+                    .children(rows)
                     .children(form_notice.map(|notice| {
                         div()
                             .px_3()
@@ -652,7 +653,6 @@ impl Render for FormPage {
                             .text_color(theme::danger())
                             .child(error)
                     }))
-                    .children(rows)
                     .child(
                         div()
                             .w_full()

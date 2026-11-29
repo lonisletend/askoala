@@ -412,12 +412,12 @@ impl LauncherView {
             return;
         }
         self.running_actions = self.running_actions.saturating_sub(1);
-        let has_errors = !outcome.errors.is_empty();
+        let has_field_errors = outcome.errors.keys().any(|key| !key.is_empty());
         if let Some(open) = &self.form {
             open.page.update(cx, |page, cx| {
                 page.show_feedback(outcome.errors, outcome.notice, cx);
             });
-            if has_errors {
+            if has_field_errors {
                 self.refocus = true;
             }
         }
