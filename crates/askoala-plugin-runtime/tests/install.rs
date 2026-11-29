@@ -258,6 +258,7 @@ fn host(work: &Path, system: &Path) -> PluginHost {
             enabled: false,
             ..Default::default()
         },
+        services: None,
     };
     let roots = vec![
         (work.join("data/plugins"), Source::User),

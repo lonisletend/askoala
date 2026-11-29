@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 askoala-protocol = { path = "../askoala-protocol" }
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]

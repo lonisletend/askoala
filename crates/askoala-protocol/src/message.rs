@@ -263,12 +263,45 @@ pub struct SubmitParams {
 }
 
 /// Errors by field id keep the form open; the key `""` is a message for
-/// the whole form. Without errors the form closes and `outcome` applies.
+/// the whole form. An inline `notice` also keeps the form open with a success
+/// banner (e.g. after clicking a secondary "Test" button). Without errors or a
+/// notice, the form closes and `outcome` applies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitResult {
     pub outcome: InvokeOutcome,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub errors: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+impl SubmitResult {
+    #[must_use]
+    pub fn done(outcome: InvokeOutcome) -> Self {
+        Self {
+            outcome,
+            errors: std::collections::BTreeMap::new(),
+            notice: None,
+        }
+    }
+
+    #[must_use]
+    pub fn error(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            outcome: InvokeOutcome::KeepOpen,
+            errors: [(field.into(), message.into())].into(),
+            notice: None,
+        }
+    }
+
+    #[must_use]
+    pub fn notice(message: impl Into<String>) -> Self {
+        Self {
+            outcome: InvokeOutcome::KeepOpen,
+            errors: std::collections::BTreeMap::new(),
+            notice: Some(message.into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

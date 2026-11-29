@@ -131,20 +131,15 @@ fn main() -> ExitCode {
                     .values
                     .get("name")
                     .map(|value| value.as_text().to_owned());
-                let result = if name.as_deref().unwrap_or_default().is_empty() {
-                    SubmitResult {
-                        outcome: InvokeOutcome::KeepOpen,
-                        errors: [(
-                            "name".to_owned(),
-                            format!("{} needs a name", submit.form_id),
-                        )]
-                        .into(),
-                    }
+                let result = if submit.form_id == "test-notice" {
+                    SubmitResult::notice(format!(
+                        "Verified {}",
+                        name.as_deref().unwrap_or_default()
+                    ))
+                } else if name.as_deref().unwrap_or_default().is_empty() {
+                    SubmitResult::error("name", format!("{} needs a name", submit.form_id))
                 } else {
-                    SubmitResult {
-                        outcome: InvokeOutcome::Refresh,
-                        errors: std::collections::BTreeMap::new(),
-                    }
+                    SubmitResult::done(InvokeOutcome::Refresh)
                 };
                 send(&out, &Message::response(id, Ok(json!(result))));
             }
@@ -190,6 +185,48 @@ fn main() -> ExitCode {
                                 &[format!("answer {}", query.query_id)],
                             );
                         });
+                    }
+                    "ai_service" => {
+                        let calls = [
+                            (
+                                "ai",
+                                "complete",
+                                json!({"messages": [{"role": "user", "content": query.text}]}),
+                            ),
+                            ("clipboard", "paste_target", json!({})),
+                        ];
+                        for (capability, call_method, call_params) in calls {
+                            next_call += 1;
+                            send(
+                                &out,
+                                &Message::request(
+                                    next_call,
+                                    method::HOST_CALL,
+                                    HostCallParams {
+                                        capability: capability.to_owned(),
+                                        method: call_method.to_owned(),
+                                        params: call_params,
+                                    },
+                                ),
+                            );
+                        }
+                        let mut by_id = std::collections::BTreeMap::new();
+                        while by_id.len() < 2 {
+                            let Ok(body) = read_frame(&mut stdin) else {
+                                return ExitCode::FAILURE;
+                            };
+                            if let Ok(Incoming::Response { id, result }) = Message::decode(&body) {
+                                by_id.insert(
+                                    id,
+                                    match result {
+                                        Ok(value) => format!("ok {value}"),
+                                        Err(error) => format!("error {}", error.code),
+                                    },
+                                );
+                            }
+                        }
+                        let titles: Vec<String> = by_id.into_values().collect();
+                        render(&out, query.query_id, &titles);
                     }
                     "host_calls" => {
                         let calls = [

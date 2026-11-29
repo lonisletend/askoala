@@ -16,8 +16,12 @@ pub mod capability {
     pub const STORAGE: &str = "storage";
     /// Network access from inside the sandbox; not a host call.
     pub const NETWORK: &str = "network";
+    /// Use the host's configured AI provider profiles without seeing API keys.
+    pub const AI: &str = "ai";
+    /// Read the active selection/clipboard and paste into the previous window.
+    pub const CLIPBOARD: &str = "clipboard";
 
-    pub const ALL: &[&str] = &[STORAGE, NETWORK];
+    pub const ALL: &[&str] = &[STORAGE, NETWORK, AI, CLIPBOARD];
 }
 
 /// How a command treats the text after its alias.

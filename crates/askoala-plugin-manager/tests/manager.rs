@@ -68,6 +68,7 @@ fn installs_from_a_typed_path_then_manages_the_plugin() {
             enabled: false,
             ..Default::default()
         },
+        services: None,
     };
     let host = Arc::new(PluginHost::with_roots(
         config,

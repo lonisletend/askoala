@@ -558,7 +558,13 @@ GNOME 完整后端流程：
   读取当前选中文本（PRIMARY → CLIPBOARD → 手动输入降级链）并立即流式翻译，默认回车
   复制译文；快捷键可在 Askoala Settings 的“Translate Selection Shortcut”中直接配置。
 - `DetailView` 支持受限 Markdown 渲染（标题、列表、代码块、行内代码、粗体/斜体、
-  引用、分割线）及 Up/Down/PageUp/PageDown 键盘滚动。
+  引用、分割线）及 Up/Down/PageUp/PageDown 键盘滚动、`auto_scroll_bottom` 自动滚底。
+- 面向三方外部插件的开放能力：
+  - 表单协议支持可选次要按钮（`secondary_title` / `secondary_id`）及表单内成功提示
+    `SubmitResult.notice`；
+  - `host/call` 新增 `ai`（`profiles`、`complete`，不暴露密钥）和 `clipboard`
+    （`read_selection`、`paste`、`paste_target`）两个能力，三方插件在 `plugin.toml`
+    声明并获授权后即可经由 `askoala-plugin-sdk` 直接调用。
 
 ## 9. GNOME Shell 扩展
 

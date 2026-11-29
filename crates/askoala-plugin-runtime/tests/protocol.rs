@@ -69,6 +69,7 @@ fn fixture_with_grants(mode: &str, declared: &[&str], granted: &[&str]) -> Fixtu
             enabled: false,
             ..Default::default()
         },
+        services: None,
     };
     Fixture {
         plugin: first_command(ExternalPlugin::new(
@@ -338,6 +339,7 @@ fn sandboxed_with(
         config_dir: dir.path().join("config"),
         secrets: std::sync::Arc::new(askoala_plugin_runtime::settings::MemorySecrets::default()),
         sandbox,
+        services: None,
     };
     let granted: Vec<String> = declared
         .iter()
@@ -481,6 +483,7 @@ fn settings_fixture(mode: &str) -> Fixture {
             enabled: false,
             ..Default::default()
         },
+        services: None,
     };
     Fixture {
         plugin: first_command(ExternalPlugin::new(
@@ -578,6 +581,7 @@ fn commands_share_one_process_and_tell_the_plugin_which_was_asked() {
             enabled: false,
             ..Default::default()
         },
+        services: None,
     };
     let plugin = Arc::new(ExternalPlugin::new(
         dir.path().to_owned(),
@@ -625,4 +629,90 @@ fn commands_share_one_process_and_tell_the_plugin_which_was_asked() {
         pid(&answers[1]),
         "one process for both commands"
     );
+}
+
+#[test]
+fn form_submit_passes_inline_notice_through() {
+    let fx = fixture("echo", &[]);
+    let values = [(
+        "name".to_owned(),
+        askoala_core::view::FieldValue::Text("alice".to_owned()),
+    )]
+    .into();
+    let outcome = fx.plugin.submit("test-notice", &values);
+    assert!(outcome.errors.is_empty());
+    assert_eq!(outcome.notice.as_deref(), Some("Verified alice"));
+    assert_eq!(outcome.outcome, ActionOutcome::KeepOpen);
+}
+
+#[test]
+fn host_services_enforces_grants_and_serves_ai_and_clipboard() {
+    #[derive(Debug)]
+    struct StubServices;
+
+    impl askoala_plugin_runtime::HostServices for StubServices {
+        fn call(
+            &self,
+            capability: &str,
+            method: &str,
+            params: &serde_json::Value,
+        ) -> Result<serde_json::Value, askoala_protocol::message::RpcError> {
+            match (capability, method) {
+                ("ai", "complete") => Ok(serde_json::json!({
+                    "text": format!("echo:{}", params["messages"][0]["content"].as_str().unwrap_or("")),
+                })),
+                ("clipboard", "paste_target") => Ok(serde_json::json!({"target": "Terminal"})),
+                _ => Err(askoala_protocol::message::RpcError::new(
+                    askoala_protocol::message::error_code::METHOD_NOT_FOUND,
+                    "unknown",
+                )),
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    let script = dir.path().join("bin/mock");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec '{}' ai_service\n",
+            env!("CARGO_BIN_EXE_askoala-mock-plugin")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = Manifest::parse(
+        "manifest_version = 1\nid = \"mock\"\nname = \"Mock\"\nversion = \"1\"\nprotocol = 1\n\
+         entrypoint = \"bin/mock\"\ncapabilities = [\"ai\", \"clipboard\"]\n\
+         [[commands]]\nid = \"main\"\nname = \"Main\"\n",
+    )
+    .unwrap();
+    let config = RuntimeConfig {
+        host_version: "test".to_owned(),
+        data_dir: dir.path().join("data"),
+        config_dir: dir.path().join("config"),
+        secrets: Arc::new(askoala_plugin_runtime::settings::MemorySecrets::default()),
+        sandbox: askoala_plugin_runtime::SandboxConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        services: Some(Arc::new(StubServices)),
+    };
+    // Grant only "ai", deny "clipboard".
+    let fx = Fixture {
+        plugin: first_command(ExternalPlugin::new(
+            dir.path().to_owned(),
+            manifest,
+            &["ai".to_owned()],
+            &config,
+        )),
+        dir,
+        latest: Arc::new(AtomicU64::new(0)),
+        updates: Arc::default(),
+    };
+    fx.query(1, "hello");
+    let results = titles(&fx.wait(1));
+    assert_eq!(results[0], "ok {\"text\":\"echo:hello\"}");
+    assert_eq!(results[1], "error -32001");
 }

@@ -32,6 +32,7 @@ pub trait TextPaster: Send + Sync {
 
 /// Built-in AI plugin bundle holding the shared config store and commands.
 pub struct AiPlugin {
+    store: ConfigStore,
     providers_cmd: Arc<AiProviders>,
     chat: Arc<AiChat>,
     translate: Arc<AiTranslate>,
@@ -47,12 +48,18 @@ impl AiPlugin {
         let store = ConfigStore::new(config_path, secrets);
         let providers_cmd = Arc::new(AiProviders::new(store.clone()));
         let chat = Arc::new(AiChat::new(store.clone(), paster.clone()));
-        let translate = Arc::new(AiTranslate::new(store, paster));
+        let translate = Arc::new(AiTranslate::new(store.clone(), paster));
         Self {
+            store,
             providers_cmd,
             chat,
             translate,
         }
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &ConfigStore {
+        &self.store
     }
 
     #[must_use]

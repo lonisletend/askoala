@@ -87,6 +87,14 @@ fn check_form(form: &Form) -> Result<(), String> {
         form.description.as_deref().unwrap_or_default(),
     )?;
     text("submit title", &form.submit_title)?;
+    text(
+        "secondary title",
+        form.secondary_title.as_deref().unwrap_or_default(),
+    )?;
+    text(
+        "secondary id",
+        form.secondary_id.as_deref().unwrap_or_default(),
+    )?;
     if form.fields.len() > MAX_FORM_FIELDS {
         return Err(format!(
             "{} form fields exceed the limit of {MAX_FORM_FIELDS}",

@@ -54,10 +54,91 @@ pub use askoala_protocol::{
     message::{InvokeOutcome, RpcError, SubmitResult, error_code},
     view,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-/// How long a host call may take before the SDK gives up.
+/// How long a standard host call may take before the SDK gives up.
 const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an AI completion host call may take before the SDK gives up.
+const AI_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One chat message passed to [`Host::ai_complete`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiMessage {
+    /// `"user"` or `"assistant"`.
+    pub role: String,
+    pub content: String,
+}
+
+impl AiMessage {
+    #[must_use]
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_owned(),
+            content: content.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            content: content.into(),
+        }
+    }
+}
+
+/// Request parameters for [`Host::ai_complete`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AiRequest {
+    /// Optional profile ID from [`Host::ai_profiles`]; omitted uses the host's
+    /// default AI provider profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    pub messages: Vec<AiMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+/// Public summary of one host-configured AI provider profile (never contains API keys).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiProfileInfo {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub model: String,
+}
+
+/// Result returned by [`Host::ai_profiles`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiProfiles {
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<AiProfileInfo>,
+}
+
+/// Result returned by [`Host::ai_complete`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiResponse {
+    pub text: String,
+    pub model: String,
+    pub profile_id: String,
+    pub profile_name: String,
+}
+
+/// Text read from the active desktop selection or clipboard via
+/// [`Host::clipboard_read_selection`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    pub text: String,
+    /// `"selection"`, `"clipboard"`, or `""` when nothing is available.
+    pub source: String,
+}
 
 /// Plugin behaviour. Both methods run on worker threads and may block.
 pub trait Plugin: Send + Sync + 'static {
@@ -91,14 +172,7 @@ pub trait Plugin: Send + Sync + 'static {
         _values: &view::FormValues,
         _host: &Host,
     ) -> SubmitResult {
-        SubmitResult {
-            outcome: InvokeOutcome::KeepOpen,
-            errors: [(
-                String::new(),
-                "This plugin does not accept forms".to_owned(),
-            )]
-            .into(),
-        }
+        SubmitResult::error("", "This plugin does not accept forms")
     }
 }
 
@@ -151,13 +225,29 @@ impl Host {
         &self.capabilities
     }
 
-    /// Calls a host capability and waits for the answer.
+    /// Calls a host capability and waits up to the default timeout (5s).
     ///
     /// # Errors
     ///
     /// Returns the host's error, e.g. `CAPABILITY_DENIED`, or `UNAVAILABLE`
     /// after a timeout.
     pub fn call(&self, capability: &str, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.call_with_timeout(capability, method, params, HOST_CALL_TIMEOUT)
+    }
+
+    /// Calls a host capability with a custom timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host's error, e.g. `CAPABILITY_DENIED`, or `UNAVAILABLE`
+    /// after `timeout`.
+    pub fn call_with_timeout(
+        &self,
+        capability: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel();
         if let Ok(mut pending) = self.pending.lock() {
@@ -172,7 +262,7 @@ impl Host {
                 params,
             },
         ));
-        let result = receiver.recv_timeout(HOST_CALL_TIMEOUT);
+        let result = receiver.recv_timeout(timeout);
         if let Ok(mut pending) = self.pending.lock() {
             pending.remove(&id);
         }
@@ -215,6 +305,72 @@ impl Host {
     pub fn storage_delete(&self, key: &str) -> Result<(), RpcError> {
         self.call(capability::STORAGE, "delete", json!({ "key": key }))
             .map(drop)
+    }
+
+    /// Lists AI provider profiles configured in Askoala (no secrets included).
+    ///
+    /// # Errors
+    ///
+    /// See [`Host::call`]; requires the `ai` capability.
+    pub fn ai_profiles(&self) -> Result<AiProfiles, RpcError> {
+        let value = self.call(capability::AI, "profiles", json!({}))?;
+        serde_json::from_value(value)
+            .map_err(|error| RpcError::new(error_code::INTERNAL_ERROR, error.to_string()))
+    }
+
+    /// Runs a completion using Askoala's configured AI provider (default profile
+    /// or `request.profile`).
+    ///
+    /// # Errors
+    ///
+    /// See [`Host::call_with_timeout`]; requires the `ai` capability.
+    pub fn ai_complete(&self, request: &AiRequest) -> Result<AiResponse, RpcError> {
+        let params = serde_json::to_value(request)
+            .map_err(|error| RpcError::new(error_code::INVALID_PARAMS, error.to_string()))?;
+        let value = self.call_with_timeout(capability::AI, "complete", params, AI_CALL_TIMEOUT)?;
+        serde_json::from_value(value)
+            .map_err(|error| RpcError::new(error_code::INTERNAL_ERROR, error.to_string()))
+    }
+
+    /// Reads the active desktop primary selection, falling back to the
+    /// clipboard (skipping password-manager secrets).
+    ///
+    /// # Errors
+    ///
+    /// See [`Host::call`]; requires the `clipboard` capability.
+    pub fn clipboard_read_selection(&self) -> Result<Selection, RpcError> {
+        let value = self.call(capability::CLIPBOARD, "read_selection", json!({}))?;
+        serde_json::from_value(value)
+            .map_err(|error| RpcError::new(error_code::INTERNAL_ERROR, error.to_string()))
+    }
+
+    /// Copies `text` and pastes it into the window that was active before
+    /// Askoala. Returns `true` if paste was scheduled, `false` if only copied.
+    ///
+    /// # Errors
+    ///
+    /// See [`Host::call`]; requires the `clipboard` capability.
+    pub fn clipboard_paste(&self, text: &str) -> Result<bool, RpcError> {
+        let value = self.call(capability::CLIPBOARD, "paste", json!({ "text": text }))?;
+        Ok(value
+            .get("scheduled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// Returns the name of the application [`Host::clipboard_paste`] would
+    /// paste into, if any.
+    ///
+    /// # Errors
+    ///
+    /// See [`Host::call`]; requires the `clipboard` capability.
+    pub fn clipboard_paste_target(&self) -> Result<Option<String>, RpcError> {
+        let value = self.call(capability::CLIPBOARD, "paste_target", json!({}))?;
+        Ok(value
+            .get("target")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned))
     }
 }
 

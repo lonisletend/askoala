@@ -243,11 +243,13 @@ dependencies = [
  "askoala-platform-linux",
  "askoala-plugin-manager",
  "askoala-plugin-runtime",
+ "askoala-protocol",
  "askoala-quicklinks",
  "askoala-ui",
  "clap",
  "futures",
  "gpui",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "toml 1.1.4+spec-1.1.0",
@@ -366,6 +368,7 @@ name = "askoala-plugin-sdk"
 version = "0.1.0"
 dependencies = [
  "askoala-protocol",
+ "serde",
  "serde_json",
 ]
 

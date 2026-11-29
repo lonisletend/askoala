@@ -20,7 +20,7 @@ use askoala_platform_linux::{
 };
 use askoala_plugin_manager::PluginManager;
 use askoala_plugin_runtime::{
-    PluginHost, RuntimeConfig, SandboxConfig, SecretStore,
+    HostServices, PluginHost, RuntimeConfig, SandboxConfig, SecretStore,
     settings::{FileSecrets, UnavailableSecrets},
 };
 use askoala_quicklinks::{QuickLinks, UriOpener};
@@ -49,7 +49,7 @@ impl Catalog {
         platform: Platform,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let host = Arc::new(host(paths, plugins));
+        let secrets = secret_store(paths, plugins);
         let clip_stack = Arc::new(
             ClipStack::new(
                 &paths.state_dir.join("clipboard.sqlite"),
@@ -63,9 +63,14 @@ impl Catalog {
         );
         let ai = Arc::new(AiPlugin::new(
             paths.config_dir.join("ai.toml"),
-            Arc::clone(host.secrets()),
-            Some(platform.text_paster),
+            Arc::clone(&secrets),
+            Some(Arc::clone(&platform.text_paster)),
         ));
+        let services: Arc<dyn HostServices> = Arc::new(crate::host_services::AppHostServices::new(
+            ai.store().clone(),
+            Arc::clone(&platform.text_paster),
+        ));
+        let host = Arc::new(host_with_services(paths, plugins, secrets, Some(services)));
         let mut others: Vec<Arc<dyn Provider>> = vec![
             Arc::clone(&clip_stack) as Arc<dyn Provider>,
             Arc::clone(&quicklinks) as Arc<dyn Provider>,
@@ -274,12 +279,22 @@ pub(crate) fn secret_store(paths: &AppPaths, plugins: &PluginsConfig) -> Arc<dyn
 }
 
 fn host(paths: &AppPaths, plugins: &PluginsConfig) -> PluginHost {
+    host_with_services(paths, plugins, secret_store(paths, plugins), None)
+}
+
+fn host_with_services(
+    paths: &AppPaths,
+    plugins: &PluginsConfig,
+    secrets: Arc<dyn SecretStore>,
+    services: Option<Arc<dyn HostServices>>,
+) -> PluginHost {
     let config = RuntimeConfig {
         host_version: env!("CARGO_PKG_VERSION").to_owned(),
         data_dir: paths.data_dir.clone(),
         config_dir: paths.config_dir.clone(),
         sandbox: sandbox_config(plugins),
-        secrets: secret_store(paths, plugins),
+        secrets,
+        services,
     };
     PluginHost::new(config, reserved(), &paths.database_file())
 }

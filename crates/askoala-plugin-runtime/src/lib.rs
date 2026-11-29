@@ -10,7 +10,7 @@ pub mod storage;
 pub mod store;
 
 pub use discovery::{Discovered, Discovery, Source, discover, search_roots, user_root};
-pub use external::{ExternalCommand, ExternalPlugin, Health, RuntimeConfig};
+pub use external::{ExternalCommand, ExternalPlugin, Health, HostServices, RuntimeConfig};
 pub use host::{PluginHost, PluginStatus};
 pub use sandbox::{SandboxConfig, SandboxState};
 pub use settings::{PluginSettings, SecretStore};

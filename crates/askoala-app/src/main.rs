@@ -2,6 +2,7 @@ mod broker;
 mod cli;
 mod dbus;
 mod doctor;
+mod host_services;
 mod plugins;
 mod settings;
 mod themes;

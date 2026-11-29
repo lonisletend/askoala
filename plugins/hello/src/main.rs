@@ -186,10 +186,7 @@ impl Plugin for Hello {
         values: &view::FormValues,
         host: &Host,
     ) -> SubmitResult {
-        let error = |field: &str, message: &str| SubmitResult {
-            outcome: InvokeOutcome::KeepOpen,
-            errors: [(field.to_owned(), message.to_owned())].into(),
-        };
+        let error = |field: &str, message: &str| SubmitResult::error(field, message);
         if form_id != GREETING_FORM {
             return error("", "unknown form");
         }
@@ -203,10 +200,7 @@ impl Plugin for Hello {
         if let Err(problem) = host.storage_set(GREETING, &json!(greeting)) {
             return error("", &format!("Cannot save: {problem}"));
         }
-        SubmitResult {
-            outcome: InvokeOutcome::Refresh,
-            errors: std::collections::BTreeMap::new(),
-        }
+        SubmitResult::done(InvokeOutcome::Refresh)
     }
 }
 

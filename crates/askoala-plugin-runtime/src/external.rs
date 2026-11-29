@@ -46,12 +46,25 @@ use crate::{
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const CRASH_LIMIT: usize = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(16);
 const MAX_LOG_LINE: usize = 4096;
 /// Recent errors kept for the plugin manager's detail pane.
 const RECENT_ERRORS: usize = 5;
+
+/// Optional host-side capability broker implemented by the application for
+/// capabilities beyond plugin-private storage (such as `ai` and `clipboard`).
+pub trait HostServices: Send + Sync + std::fmt::Debug {
+    /// Handles a granted `host/call` request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JSON-RPC error if the method is unknown, parameters are
+    /// invalid, or the underlying desktop/AI service fails.
+    fn call(&self, capability: &str, method: &str, params: &Value) -> Result<Value, RpcError>;
+}
 
 /// Host settings shared by all plugins.
 #[derive(Clone, Debug)]
@@ -64,6 +77,8 @@ pub struct RuntimeConfig {
     pub sandbox: SandboxConfig,
     /// Where secret plugin settings are kept.
     pub secrets: Arc<dyn SecretStore>,
+    /// Optional handler for extra capabilities (`ai`, `clipboard`).
+    pub services: Option<Arc<dyn HostServices>>,
 }
 
 pub struct ExternalPlugin {
@@ -389,7 +404,7 @@ impl ExternalPlugin {
                         form_id: form_id.to_owned(),
                         values: values.clone(),
                     },
-                    INVOKE_TIMEOUT,
+                    SUBMIT_TIMEOUT,
                 )
                 .and_then(params::<SubmitResult>)
                 .map_err(|error| error.to_string())
@@ -398,7 +413,7 @@ impl ExternalPlugin {
             Ok(result) => FormOutcome {
                 outcome: outcome(result.outcome),
                 errors: result.errors,
-                notice: None,
+                notice: result.notice,
             },
             Err(error) => {
                 warn!(plugin = %self.inner.manifest.id, %error, "plugin form failed");
@@ -686,39 +701,68 @@ impl Inner {
                 method,
                 params: value,
             } => {
-                let result = if method == method::HOST_CALL {
-                    params::<HostCallParams>(value).and_then(|call| self.host_call(&call))
-                } else {
-                    Err(RpcError::new(
-                        error_code::METHOD_NOT_FOUND,
-                        format!("host has no method {method}"),
-                    ))
+                if method != method::HOST_CALL {
+                    connection.send(&Message::response(
+                        id,
+                        Err(RpcError::new(
+                            error_code::METHOD_NOT_FOUND,
+                            format!("host has no method {method}"),
+                        )),
+                    ));
+                    return;
+                }
+                let call = match params::<HostCallParams>(value) {
+                    Ok(call) => call,
+                    Err(error) => {
+                        connection.send(&Message::response(id, Err(error)));
+                        return;
+                    }
                 };
-                connection.send(&Message::response(id, result));
+                if !self.granted.contains(&call.capability) {
+                    warn!(plugin = %self.manifest.id, capability = %call.capability, "denied host call");
+                    connection.send(&Message::response(
+                        id,
+                        Err(RpcError::new(
+                            error_code::CAPABILITY_DENIED,
+                            format!("capability {} is not granted", call.capability),
+                        )),
+                    ));
+                    return;
+                }
+                if call.capability == capability::STORAGE {
+                    let result = self.storage.call(&call.method, &call.params);
+                    connection.send(&Message::response(id, result));
+                    return;
+                }
+                let Some(services) = self.config.services.clone() else {
+                    connection.send(&Message::response(
+                        id,
+                        Err(RpcError::new(
+                            error_code::METHOD_NOT_FOUND,
+                            format!("capability {} is not implemented", call.capability),
+                        )),
+                    ));
+                    return;
+                };
+                // Run non-storage capabilities (e.g. AI / clipboard) off the
+                // stdout reader thread so the plugin can keep rendering while
+                // the call is in flight.
+                let connection = Arc::clone(connection);
+                let spawned = thread::Builder::new()
+                    .name(format!("askoala-host-{}", call.capability))
+                    .spawn(move || {
+                        let result = services.call(&call.capability, &call.method, &call.params);
+                        connection.send(&Message::response(id, result));
+                    });
+                if let Err(error) = spawned {
+                    warn!(%error, "failed to spawn host/call worker");
+                }
             }
             Incoming::Response { id, result } => {
                 if let Some(sender) = lock(&connection.pending).remove(&id) {
                     let _ = sender.send(result);
                 }
             }
-        }
-    }
-
-    /// Capability broker: only granted capabilities pass.
-    fn host_call(&self, call: &HostCallParams) -> Result<Value, RpcError> {
-        if !self.granted.contains(&call.capability) {
-            warn!(plugin = %self.manifest.id, capability = %call.capability, "denied host call");
-            return Err(RpcError::new(
-                error_code::CAPABILITY_DENIED,
-                format!("capability {} is not granted", call.capability),
-            ));
-        }
-        match call.capability.as_str() {
-            capability::STORAGE => self.storage.call(&call.method, &call.params),
-            other => Err(RpcError::new(
-                error_code::METHOD_NOT_FOUND,
-                format!("capability {other} is not implemented"),
-            )),
         }
     }
 
