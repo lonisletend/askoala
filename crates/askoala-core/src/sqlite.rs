@@ -136,12 +136,26 @@ mod tests {
     #[test]
     fn unwritable_directory_is_an_error_not_a_quarantine() {
         let dir = tempfile::tempdir().unwrap();
+        // A regular file as the parent path fails to open even under root
+        // (e.g. inside CI containers where chmod 0o500 is bypassed by CAP_DAC_OVERRIDE).
+        let not_a_dir = dir.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"keep").unwrap();
+        let result = open(&not_a_dir.join("state.sqlite"), init);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&not_a_dir).unwrap(), b"keep");
+
+        // On non-root runs, also verify a read-only directory returns an error.
         let locked = dir.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let result = open(&locked.join("state.sqlite"), init);
+        let probe = locked.join(".probe");
+        let enforced = std::fs::File::create(&probe).is_err();
+        let _ = std::fs::remove_file(&probe);
+        if enforced {
+            let result = open(&locked.join("state.sqlite"), init);
+            assert!(result.is_err());
+        }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(result.is_err());
     }
 
     #[test]
