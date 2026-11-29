@@ -329,11 +329,6 @@ fn render_chat_body(state: &ChatState) -> String {
         body.push_str("\n\n");
     }
     if state.messages.is_empty() {
-        body.push_str(
-            "Type a question above and press **Enter** to start chatting.\n\n\
-             - Follow-up questions keep the conversation context.\n\
-             - Press **Ctrl+K** for New Chat, Copy, Regenerate, or Model Settings.",
-        );
         return body;
     }
     for (idx, entry) in state.messages.iter().enumerate() {

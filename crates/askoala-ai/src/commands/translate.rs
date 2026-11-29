@@ -238,14 +238,7 @@ impl AiTranslate {
             body.push_str("\n\n");
         }
 
-        if state.source_text.is_empty() && !state.streaming {
-            body.push_str(
-                "Type or paste Chinese / English text above and press **Enter** to translate.\n\n\
-                 - Supports words (dictionary-style), sentences, and technical paragraphs.\n\
-                 - Set **Translate Selection Shortcut** in Askoala Settings to translate \
-                 highlighted text (or clipboard) in one keystroke.",
-            );
-        } else {
+        if !state.source_text.is_empty() || state.streaming {
             if state.result.is_empty() && state.streaming {
                 body.push_str("*Translating…*");
             } else {
