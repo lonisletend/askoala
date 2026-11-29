@@ -16,7 +16,6 @@ askoala-calc = { path = "../askoala-calc" }
 askoala-clip-stack = { path = "../askoala-clip-stack" }
 askoala-core = { path = "../askoala-core" }
 askoala-platform-linux = { path = "../askoala-platform-linux" }
-askoala-fake-providers = { path = "../askoala-fake-providers" }
 askoala-launch = { path = "../askoala-launch" }
 askoala-plugin-manager = { path = "../askoala-plugin-manager" }
 askoala-plugin-runtime = { path = "../askoala-plugin-runtime" }

@@ -7,8 +7,8 @@ readonly SYSTEMD_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 readonly DBUS_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/dbus-1/services"
 readonly BIN_PATH="${BIN_DIR}/askoala"
 
-# ASKOALA_PROFILE=release installs an optimized build, e.g. for measurements.
-readonly PROFILE="${ASKOALA_PROFILE:-debug}"
+# ASKOALA_PROFILE=release installs an optimized build.
+readonly PROFILE="${ASKOALA_PROFILE:-release}"
 case "$PROFILE" in
     debug) readonly CARGO_PROFILE=() ;;
     release) readonly CARGO_PROFILE=(--release) ;;
@@ -16,30 +16,21 @@ case "$PROFILE" in
 esac
 
 cd "$REPO_ROOT"
-cargo build "${CARGO_PROFILE[@]}" -p askoala-app -p askoala-hello
+cargo build "${CARGO_PROFILE[@]}" -p askoala-app
 
 install -d -m 0755 "$BIN_DIR" "$SYSTEMD_DIR" "$DBUS_DIR"
 install -m 0755 "target/${PROFILE}/askoala" "$BIN_PATH"
 
-# Example external plugin (plugins/hello), through the regular installer.
-readonly PACKAGE_DIR=$(mktemp -d)
-trap 'rm -rf -- "$PACKAGE_DIR"' EXIT
-install -D -m 0644 plugins/hello/plugin.toml "${PACKAGE_DIR}/plugin.toml"
-install -D -m 0755 "target/${PROFILE}/askoala-hello" "${PACKAGE_DIR}/bin/askoala-hello"
-"$BIN_PATH" plugin install --yes "$PACKAGE_DIR"
 sed "s|/usr/bin/askoala|${BIN_PATH}|g" \
     packaging/systemd/askoala.service >"${SYSTEMD_DIR}/askoala.service"
 sed "s|/usr/bin/askoala|${BIN_PATH}|g" \
     packaging/dbus/com.lonestack.askoala.App.service >"${DBUS_DIR}/com.lonestack.askoala.App.service"
 
-# Identifiers moved from io.askoala to com.lonestack.askoala on 2026-11-10.
-rm -f "${DBUS_DIR}/io.askoala.App.service"
-
 systemctl --user daemon-reload
 # The unit has no [Install] section; drop links left by older installs.
 systemctl --user disable askoala.service 2>/dev/null || true
 
-printf 'Installed development binary: %s\n' "$BIN_PATH"
+printf 'Installed binary: %s\n' "$BIN_PATH"
 printf 'Installed systemd unit: %s\n' "${SYSTEMD_DIR}/askoala.service"
 
 # A running daemon keeps the old binary; the GNOME extension (or the next

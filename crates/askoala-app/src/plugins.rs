@@ -35,7 +35,7 @@ pub(crate) struct Catalog {
     clip_stack: Arc<ClipStack>,
     ai: Arc<AiPlugin>,
     launch: Arc<LaunchProvider>,
-    /// The plugin manager and demo commands.
+    /// Built-in commands (plugin manager, clipboard, quicklinks, AI, settings, etc.).
     builtins: Vec<Arc<dyn Provider>>,
     /// Commands last given to launch, to skip needless index rebuilds.
     indexed: Mutex<Vec<CommandInfo>>,
@@ -79,7 +79,6 @@ impl Catalog {
             platform.settings,
         ];
         others.extend(ai.providers());
-        others.extend(askoala_fake_providers::providers());
         let mut builtin_infos = vec![askoala_launch::command_info()];
         builtin_infos.extend(others.iter().map(|provider| provider.info()));
         let watched = Arc::clone(&clip_stack);
@@ -242,18 +241,19 @@ fn commands(builtins: &[Arc<dyn Provider>], host: &PluginHost) -> Vec<CommandInf
 
 /// Ids external plugins may not take.
 fn reserved() -> Vec<String> {
-    let mut reserved: Vec<String> = askoala_fake_providers::providers()
-        .iter()
-        .map(|provider| provider.info().id)
-        .collect();
-    reserved.push(askoala_launch::COMMAND_ID.to_owned());
-    reserved.push(askoala_plugin_manager::COMMAND_ID.to_owned());
-    reserved.push(askoala_ui::SHORTCUTS_COMMAND_ID.to_owned());
-    reserved.push(askoala_clip_stack::COMMAND_ID.to_owned());
-    reserved.push(askoala_quicklinks::COMMAND_ID.to_owned());
-    reserved.push(crate::themes::COMMAND_ID.to_owned());
-    reserved.push(crate::settings::COMMAND_ID.to_owned());
-    reserved
+    vec![
+        askoala_launch::COMMAND_ID.to_owned(),
+        askoala_plugin_manager::COMMAND_ID.to_owned(),
+        askoala_ui::SHORTCUTS_COMMAND_ID.to_owned(),
+        askoala_clip_stack::COMMAND_ID.to_owned(),
+        askoala_quicklinks::COMMAND_ID.to_owned(),
+        "ai".to_owned(),
+        askoala_ai::CHAT_COMMAND_ID.to_owned(),
+        askoala_ai::TRANSLATE_COMMAND_ID.to_owned(),
+        askoala_ai::PROVIDERS_COMMAND_ID.to_owned(),
+        crate::themes::COMMAND_ID.to_owned(),
+        crate::settings::COMMAND_ID.to_owned(),
+    ]
 }
 
 pub(crate) fn sandbox_config(plugins: &PluginsConfig) -> SandboxConfig {

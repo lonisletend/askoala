@@ -238,7 +238,6 @@ dependencies = [
  "askoala-calc",
  "askoala-clip-stack",
  "askoala-core",
- "askoala-fake-providers",
  "askoala-launch",
  "askoala-platform-linux",
  "askoala-plugin-manager",
@@ -287,29 +286,6 @@ dependencies = [
  "thiserror 2.0.18",
  "toml 1.1.4+spec-1.1.0",
  "tracing",
-]
-
-[[package]]
-name = "askoala-fake-providers"
-version = "0.1.0"
-dependencies = [
- "askoala-core",
-]
-
-[[package]]
-name = "askoala-gpui-smoke"
-version = "0.1.0"
-dependencies = [
- "gpui",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "askoala-hello"
-version = "0.1.0"
-dependencies = [
- "askoala-plugin-sdk",
- "serde_json",
 ]
 
 [[package]]
