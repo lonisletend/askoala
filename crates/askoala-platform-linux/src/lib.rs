@@ -46,6 +46,8 @@ pub const CLIPBOARD_IMAGE_CAPABILITY: &str = "clipboard-image-v1";
 pub const PASTE_CAPABILITY: &str = "paste-v1";
 /// `OpenUri`: open a link with its default handler and focus.
 pub const URI_OPEN_CAPABILITY: &str = "uri-open-v1";
+/// `GetSelection`: read the active primary selection with clipboard fallback.
+pub const SELECTION_CAPABILITY: &str = "selection-v1";
 /// Environment variable the extension sets on the daemon it supervises.
 pub const SUPERVISOR_ENV: &str = "ASKOALA_SUPERVISOR";
 pub const GNOME_SUPERVISOR: &str = "gnome-shell";
@@ -248,6 +250,17 @@ impl GnomeExtension {
     /// Returns an error when the extension call fails.
     pub fn paste_image(&self, mime: &str, data: &[u8]) -> Result<String, PlatformError> {
         self.call("PasteImage", &(mime, data))
+    }
+
+    /// Reads the active primary selection, falling back to the clipboard.
+    /// Returns `(text, source)` where `source` is `"selection"`, `"clipboard"`,
+    /// or `""` when nothing is available.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the extension call fails.
+    pub fn selection(&self) -> Result<(String, String), PlatformError> {
+        self.call("GetSelection", &())
     }
 
     fn call<B, R>(&self, method: &str, body: &B) -> Result<R, PlatformError>

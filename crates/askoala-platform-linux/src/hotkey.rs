@@ -12,6 +12,8 @@ use std::process::Command;
 const MEDIA_KEYS: &str = "org.gnome.settings-daemon.plugins.media-keys";
 const CUSTOM: &str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
 const OWN_PATH: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/askoala/";
+const TRANSLATE_PATH: &str =
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/askoala-translate/";
 /// Schemas whose keys hold GNOME's built-in shortcuts.
 const SYSTEM_SCHEMAS: &[&str] = &[
     "org.gnome.desktop.wm.keybindings",
@@ -41,6 +43,20 @@ impl CustomShortcut {
             .is_some_and(|program| program.rsplit('/').next() == Some("askoala"))
             && words.contains(&"--toggle")
             && !words.contains(&"--plugin")
+    }
+
+    /// Runs `askoala` with `--plugin ai.translate` and `--selection`.
+    #[must_use]
+    pub fn triggers_translate(&self) -> bool {
+        let words: Vec<&str> = self.command.split_whitespace().collect();
+        let is_askoala = words
+            .first()
+            .is_some_and(|program| program.rsplit('/').next() == Some("askoala"));
+        let targets_translate = words
+            .windows(2)
+            .any(|pair| pair[0] == "--plugin" && pair[1] == "ai.translate")
+            || words.contains(&"--plugin=ai.translate");
+        is_askoala && targets_translate && words.contains(&"--selection")
     }
 }
 
@@ -248,6 +264,17 @@ pub fn current() -> Result<Option<CustomShortcut>, String> {
         .find(CustomShortcut::toggles_askoala))
 }
 
+/// The shortcut that triggers AI Translate on the current selection, if any.
+///
+/// # Errors
+///
+/// Fails when gsettings is unavailable.
+pub fn current_translate() -> Result<Option<CustomShortcut>, String> {
+    Ok(custom_shortcuts()?
+        .into_iter()
+        .find(CustomShortcut::triggers_translate))
+}
+
 /// Who else uses `accelerator`, as a name for the error message.
 fn conflict(accelerator: &str, own_path: Option<&str>) -> Result<Option<String>, String> {
     for shortcut in custom_shortcuts()? {
@@ -279,10 +306,10 @@ fn conflict(accelerator: &str, own_path: Option<&str>) -> Result<Option<String>,
     Ok(None)
 }
 
-fn add_own_entry(command: &str) -> Result<(), String> {
+fn add_own_entry(own_path: &str, name: &str, command: &str) -> Result<(), String> {
     let mut paths = custom_paths()?;
-    if !paths.iter().any(|path| path == OWN_PATH) {
-        paths.push(OWN_PATH.to_owned());
+    if !paths.iter().any(|path| path == own_path) {
+        paths.push(own_path.to_owned());
         let list = format!(
             "[{}]",
             paths
@@ -293,9 +320,38 @@ fn add_own_entry(command: &str) -> Result<(), String> {
         );
         gsettings(&["set", MEDIA_KEYS, "custom-keybindings", &list])?;
     }
-    let schema = format!("{CUSTOM}:{OWN_PATH}");
-    gsettings(&["set", &schema, "name", &quote("Askoala")])?;
+    let schema = format!("{CUSTOM}:{own_path}");
+    gsettings(&["set", &schema, "name", &quote(name)])?;
     gsettings(&["set", &schema, "command", &quote(command)])?;
+    Ok(())
+}
+
+fn set_binding(
+    existing: Option<&CustomShortcut>,
+    own_path: &str,
+    name: &str,
+    accelerator: &str,
+    command: &str,
+) -> Result<(), String> {
+    if !accelerator.is_empty()
+        && let Some(owner) = conflict(accelerator, existing.map(|shortcut| shortcut.path.as_str()))?
+    {
+        return Err(format!(
+            "{} is already used by {owner}",
+            display(accelerator)
+        ));
+    }
+    let path = if let Some(shortcut) = existing {
+        shortcut.path.clone()
+    } else {
+        if accelerator.is_empty() {
+            return Ok(());
+        }
+        add_own_entry(own_path, name, command)?;
+        own_path.to_owned()
+    };
+    let schema = format!("{CUSTOM}:{path}");
+    gsettings(&["set", &schema, "binding", &quote(accelerator)])?;
     Ok(())
 }
 
@@ -306,30 +362,29 @@ fn add_own_entry(command: &str) -> Result<(), String> {
 ///
 /// Returns a message when the binding is taken or gsettings fails.
 pub fn set(accelerator: &str, command: &str) -> Result<(), String> {
-    let existing = current()?;
-    if !accelerator.is_empty()
-        && let Some(owner) = conflict(
-            accelerator,
-            existing.as_ref().map(|shortcut| shortcut.path.as_str()),
-        )?
-    {
-        return Err(format!(
-            "{} is already used by {owner}",
-            display(accelerator)
-        ));
-    }
-    let path = if let Some(shortcut) = &existing {
-        shortcut.path.clone()
-    } else {
-        if accelerator.is_empty() {
-            return Ok(());
-        }
-        add_own_entry(command)?;
-        OWN_PATH.to_owned()
-    };
-    let schema = format!("{CUSTOM}:{path}");
-    gsettings(&["set", &schema, "binding", &quote(accelerator)])?;
-    Ok(())
+    set_binding(
+        current()?.as_ref(),
+        OWN_PATH,
+        "Askoala",
+        accelerator,
+        command,
+    )
+}
+
+/// Binds `accelerator` to `command` for translating selected text.
+/// An empty accelerator disables the shortcut.
+///
+/// # Errors
+///
+/// Returns a message when the binding is taken or gsettings fails.
+pub fn set_translate(accelerator: &str, command: &str) -> Result<(), String> {
+    set_binding(
+        current_translate()?.as_ref(),
+        TRANSLATE_PATH,
+        "Askoala Translate Selection",
+        accelerator,
+        command,
+    )
 }
 
 #[cfg(test)]
@@ -377,6 +432,12 @@ mod tests {
         assert!(shortcut("/home/me/.local/bin/askoala --toggle").toggles_askoala());
         assert!(!shortcut("askoala --toggle --plugin clip-stack").toggles_askoala());
         assert!(!shortcut("ulauncher-toggle").toggles_askoala());
+        assert!(
+            shortcut("/home/me/.local/bin/askoala --toggle --plugin ai.translate --selection")
+                .triggers_translate()
+        );
+        assert!(!shortcut("askoala --toggle --plugin ai.translate").triggers_translate());
+        assert!(!shortcut("askoala --toggle").triggers_translate());
     }
 }
 

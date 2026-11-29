@@ -11,6 +11,7 @@ name = "askoala"
 path = "src/main.rs"
 
 [dependencies]
+askoala-ai = { path = "../askoala-ai" }
 askoala-calc = { path = "../askoala-calc" }
 askoala-clip-stack = { path = "../askoala-clip-stack" }
 askoala-core = { path = "../askoala-core" }

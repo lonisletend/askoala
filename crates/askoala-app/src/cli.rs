@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use crate::plugins::PluginCommand;
 
 #[derive(Debug, Parser)]
+#[allow(clippy::struct_excessive_bools, reason = "independent CLI flags")]
 #[command(
     name = "askoala",
     version,
@@ -17,7 +18,7 @@ pub(crate) struct Cli {
     #[arg(long, conflicts_with_all = ["toggle", "hide", "invoke"])]
     show: bool,
 
-    #[arg(long, conflicts_with_all = ["toggle", "show", "invoke", "plugin", "query"])]
+    #[arg(long, conflicts_with_all = ["toggle", "show", "invoke", "plugin", "query", "selection"])]
     hide: bool,
 
     #[arg(long, value_name = "PLUGIN", conflicts_with_all = ["toggle", "show", "hide"])]
@@ -28,6 +29,10 @@ pub(crate) struct Cli {
 
     #[arg(long, value_name = "TEXT")]
     query: Option<String>,
+
+    /// Read the active selection (falling back to the clipboard) as input.
+    #[arg(long)]
+    selection: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -70,6 +75,7 @@ impl Cli {
                 || self.invoke.is_some()
                 || self.plugin.is_some()
                 || self.query.is_some()
+                || self.selection
             {
                 bail!("subcommands cannot be combined with window arguments");
             }
@@ -85,24 +91,22 @@ impl Cli {
         }
         if let Some(plugin) = self.invoke {
             validate_plugin(&plugin)?;
-            return Ok(Operation::Request(CommandRequest::invoke(
-                plugin, self.query,
-            )));
+            return Ok(Operation::Request(
+                CommandRequest::invoke(plugin, self.query).with_selection(self.selection),
+            ));
         }
         if let Some(plugin) = &self.plugin {
             validate_plugin(plugin)?;
         }
         if self.toggle {
-            return Ok(Operation::Request(CommandRequest::toggle(
-                self.plugin,
-                self.query,
-            )));
+            return Ok(Operation::Request(
+                CommandRequest::toggle(self.plugin, self.query).with_selection(self.selection),
+            ));
         }
 
-        Ok(Operation::Request(CommandRequest::show(
-            self.plugin,
-            self.query,
-        )))
+        Ok(Operation::Request(
+            CommandRequest::show(self.plugin, self.query).with_selection(self.selection),
+        ))
     }
 }
 
@@ -154,6 +158,27 @@ mod tests {
         assert_eq!(request.action, WindowAction::Toggle);
         assert_eq!(request.plugin.as_deref(), Some("clip-stack"));
         assert_eq!(request.query.as_deref(), Some("hello"));
+        assert!(!request.use_selection);
+    }
+
+    #[test]
+    fn parses_selection_flag() {
+        let operation = Cli::try_parse_from([
+            "askoala",
+            "--toggle",
+            "--plugin",
+            "ai.translate",
+            "--selection",
+        ])
+        .unwrap()
+        .operation()
+        .unwrap();
+        let Operation::Request(request) = operation else {
+            panic!("expected a request");
+        };
+        assert_eq!(request.action, WindowAction::Toggle);
+        assert_eq!(request.plugin.as_deref(), Some("ai.translate"));
+        assert!(request.use_selection);
     }
 
     #[test]

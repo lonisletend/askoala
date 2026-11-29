@@ -51,6 +51,21 @@ impl AppInterface {
         self.dispatch(CommandRequest::invoke(plugin.to_owned(), optional(query)))
     }
 
+    fn open_with_selection(
+        &self,
+        action: &str,
+        plugin: &str,
+        query: &str,
+    ) -> fdo::Result<(bool, String, String)> {
+        let request = match action {
+            "toggle" => CommandRequest::toggle(optional(plugin), optional(query)),
+            "invoke" => CommandRequest::invoke(plugin.to_owned(), optional(query)),
+            _ => CommandRequest::show(optional(plugin), optional(query)),
+        }
+        .with_selection(true);
+        self.dispatch(request)
+    }
+
     /// Rediscovers plugins after the CLI changed them.
     fn reload_plugins(&self) {
         self.broker.notify(DaemonEvent::PluginsChanged);
@@ -179,29 +194,45 @@ fn send_request(request: &CommandRequest) -> Result<(CommandResponse, Option<Own
     let connection = Connection::session().context("failed to connect to the session bus")?;
     let proxy = Proxy::new(&connection, APP_BUS_NAME, APP_OBJECT_PATH, APP_INTERFACE)
         .context("failed to create application D-Bus proxy")?;
-    let reply = match request.action {
-        WindowAction::Show => proxy.call_method(
-            "Show",
+    let reply = if request.use_selection && request.action != WindowAction::Hide {
+        let action = match request.action {
+            WindowAction::Toggle => "toggle",
+            WindowAction::Invoke => "invoke",
+            WindowAction::Show | WindowAction::Hide => "show",
+        };
+        proxy.call_method(
+            "OpenWithSelection",
             &(
+                action,
                 request.plugin.as_deref().unwrap_or(""),
                 request.query.as_deref().unwrap_or(""),
             ),
-        ),
-        WindowAction::Hide => proxy.call_method("Hide", &()),
-        WindowAction::Toggle => proxy.call_method(
-            "Toggle",
-            &(
-                request.plugin.as_deref().unwrap_or(""),
-                request.query.as_deref().unwrap_or(""),
+        )
+    } else {
+        match request.action {
+            WindowAction::Show => proxy.call_method(
+                "Show",
+                &(
+                    request.plugin.as_deref().unwrap_or(""),
+                    request.query.as_deref().unwrap_or(""),
+                ),
             ),
-        ),
-        WindowAction::Invoke => proxy.call_method(
-            "Invoke",
-            &(
-                request.plugin.as_deref().unwrap_or(""),
-                request.query.as_deref().unwrap_or(""),
+            WindowAction::Hide => proxy.call_method("Hide", &()),
+            WindowAction::Toggle => proxy.call_method(
+                "Toggle",
+                &(
+                    request.plugin.as_deref().unwrap_or(""),
+                    request.query.as_deref().unwrap_or(""),
+                ),
             ),
-        ),
+            WindowAction::Invoke => proxy.call_method(
+                "Invoke",
+                &(
+                    request.plugin.as_deref().unwrap_or(""),
+                    request.query.as_deref().unwrap_or(""),
+                ),
+            ),
+        }
     }
     .context("application D-Bus request failed")?;
     let replier = reply.header().sender().map(|name| name.to_owned().into());

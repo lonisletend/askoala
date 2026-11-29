@@ -23,6 +23,7 @@ const CAPABILITIES = [
     'clipboard-image-v1',
     'paste-v1',
     'uri-open-v1',
+    'selection-v1',
 ];
 
 // Password managers (KeePassXC, KDE) mark secrets with this target.
@@ -104,6 +105,10 @@ const INTERFACE_XML = `
     <method name="OpenUri">
       <arg name="uri" type="s" direction="in"/>
       <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="GetSelection">
+      <arg name="text" type="s" direction="out"/>
+      <arg name="source" type="s" direction="out"/>
     </method>
     <signal name="ClipboardChanged">
       <arg name="text" type="s"/>
@@ -338,6 +343,40 @@ export default class AskoalaExtension extends Extension {
             return '';
         const app = Shell.WindowTracker.get_default().get_window_app(target);
         return app?.get_name() ?? target.get_title() ?? '';
+    }
+
+    // Reads the active primary selection, falling back to the clipboard when
+    // nothing is highlighted. Returns [text, source] where source is
+    // "selection", "clipboard", or "".
+    GetSelectionAsync(_params, invocation) {
+        if (Main.sessionMode.isLocked || !this._clipboard) {
+            invocation.return_value(new GLib.Variant('(ss)', ['', '']));
+            return;
+        }
+        const finish = (text, source) => {
+            const value = text && text.length <= MAX_CLIPBOARD_BYTES ? text : '';
+            invocation.return_value(new GLib.Variant('(ss)', [value, value ? source : '']));
+        };
+        const tryClipboard = () => {
+            const clipMimes = this._selection?.get_mimetypes(
+                Meta.SelectionType.SELECTION_CLIPBOARD) ?? [];
+            if (clipMimes.includes(SECRET_MIME_TYPE)) {
+                finish('', '');
+                return;
+            }
+            this._clipboard.get_text(St.ClipboardType.CLIPBOARD, (_cb, clipText) => {
+                if (clipText && clipText.trim().length > 0)
+                    finish(clipText, 'clipboard');
+                else
+                    finish('', '');
+            });
+        };
+        this._clipboard.get_text(St.ClipboardType.PRIMARY, (_cb, primaryText) => {
+            if (primaryText && primaryText.trim().length > 0)
+                finish(primaryText, 'selection');
+            else
+                tryClipboard();
+        });
     }
 
     // Puts `text` on the clipboard (and the primary selection, which some

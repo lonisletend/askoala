@@ -537,6 +537,26 @@ GNOME 完整后端流程：
 首版输出可供 GNOME 设置绑定的命令。自动写入 `gsettings` 放在后续阶段，且
 必须检测冲突、使用独立 custom-keybinding 路径，不能覆盖已有配置。
 
+### 8.4 ai
+
+内置 AI 插件（`crates/askoala-ai`）提供统一多协议大模型基座与上层 AI 命令：
+
+- 支持协议：`openai-chat`（OpenAI Chat Completions）、`openai-responses`（OpenAI
+  Responses API）、`anthropic-messages`（Anthropic Messages API）、`google-gemini`
+  （Google Gemini API），统一通过流式 SSE 返回增量文本。
+- 两级配置：插件级默认配置（必填：`protocol`、`gateway_url`、`model`，远程网关时
+  必填 `api_key`）与命令级可选覆写（任意未填字段自动降级使用插件级配置）。普通配置
+  存储在 `$XDG_CONFIG_HOME/askoala/ai.toml`，API Key 统一存于 `SecretStore`
+  （GNOME Keyring）。
+- `ai.chat`（别名 `ai`、`chat`）：流式多轮对话，支持停止、重新生成、新建对话、复制与
+  粘贴回复，以及表单配置与连接测试。
+- `ai.translate`（别名 `tr`、`trans`）：自适应中英互译（单词词典格式、单句译文+简注、
+  技术段落直译）。支持快捷键 `askoala --toggle --plugin ai.translate --selection`
+  读取当前选中文本（PRIMARY → CLIPBOARD → 手动输入降级链）并立即流式翻译，默认回车
+  复制译文；快捷键可在 Askoala Settings 的“Translate Selection Shortcut”中直接配置。
+- `DetailView` 支持受限 Markdown 渲染（标题、列表、代码块、行内代码、粗体/斜体、
+  引用、分割线）及 Up/Down/PageUp/PageDown 键盘滚动。
+
 ## 9. GNOME Shell 扩展
 
 扩展是可选增强，不包含搜索或业务逻辑，也从不显示、隐藏或最小化 Askoala 窗口。
@@ -550,7 +570,7 @@ GNOME 完整后端流程：
 - 通过 `com.lonestack.askoala.Platform.Gnome` 暴露带版本号和 capability 的最小
   D-Bus 接口。
 
-协议版本 2，扩展包版本 17：
+协议版本 2，扩展包版本 18：
 
 | 方法 | 签名 | capability |
 | --- | --- | --- |
@@ -569,6 +589,7 @@ GNOME 完整后端流程：
 | `Paste` | `(s text) -> s`，`scheduled` 或无目标时 `copied` | `paste-v1` |
 | `CopyImage` | `(s mime, ay data) -> b`，将图片写回剪贴板 | `clipboard-image-v1` |
 | `PasteImage` | `(s mime, ay data) -> s`，写回剪贴板后切回目标窗口并发送 Ctrl+V | `clipboard-image-v1` |
+| `GetSelection` | `() -> (s text, s source)`，优先读取 PRIMARY 选区，为空时降级读取 CLIPBOARD（跳过密码管理器 secret） | `selection-v1` |
 
 调用方不能只依赖扩展包版本判断能力，必须同时检查协议版本和 capability。daemon
 监听扩展总线名的 owner 变化，扩展重新出现时重新配置并尝试移交给受监管 daemon。

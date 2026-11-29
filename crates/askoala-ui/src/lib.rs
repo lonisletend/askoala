@@ -1,5 +1,6 @@
 mod form;
 mod icons;
+mod markdown;
 mod shortcuts;
 mod text_input;
 pub mod theme;
@@ -473,8 +474,23 @@ impl LauncherView {
 
     /// Scrolls only when the selection leaves the viewport, and then just
     /// enough to show it at the edge it crossed, like Raycast and VS Code.
+    /// In a standalone `DetailView` (with the action menu closed), Up/Down and
+    /// PageUp/PageDown scroll the detail body instead.
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.is_compact() {
+            return;
+        }
+        if matches!(self.session.view(), Some(View::Detail(_)))
+            && self.session.action_cursor().is_none()
+        {
+            let step = if delta.abs() > 1 { 240.0 } else { 48.0 };
+            let signed = if delta > 0 { -step } else { step };
+            let max_y = f32::from(self.detail_scroll.max_offset().height).max(0.0);
+            let mut offset = self.detail_scroll.offset();
+            let next_y = (f32::from(offset.y) + signed).clamp(-max_y, 0.0);
+            offset.y = px(next_y);
+            self.detail_scroll.set_offset(offset);
+            cx.notify();
             return;
         }
         self.session.move_selection(delta);
@@ -746,7 +762,7 @@ impl LauncherView {
                             .object_fit(ObjectFit::Contain),
                     )
             }))
-            .children((!detail.body.is_empty()).then(|| div().text_sm().child(detail.body.clone())))
+            .children((!detail.body.is_empty()).then(|| markdown::render(&detail.body)))
             .children((!detail.metadata.is_empty()).then(|| {
                 div()
                     .flex()

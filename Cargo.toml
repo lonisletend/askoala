@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/askoala-ai",
     "crates/askoala-app",
     "crates/askoala-calc",
     "crates/askoala-clip-stack",

@@ -23,8 +23,8 @@ use askoala_launch::AppActivator;
 use askoala_platform_linux::{
     APP_LAUNCH_CAPABILITY, CLIPBOARD_CAPABILITY, ClipboardPayload, ClipboardWatch,
     GNOME_SUPERVISOR, GnomeExtension, LAUNCHER_SUPERVISOR_CAPABILITY, PASTE_CAPABILITY,
-    SUPERVISOR_ENV, URI_OPEN_CAPABILITY, WINDOW_POSITION_CAPABILITY, WINDOW_STYLE_CAPABILITY,
-    watch_extension,
+    SELECTION_CAPABILITY, SUPERVISOR_ENV, URI_OPEN_CAPABILITY, WINDOW_POSITION_CAPABILITY,
+    WINDOW_STYLE_CAPABILITY, watch_extension,
 };
 use askoala_ui::{APP_ID, LauncherEvent, LauncherOptions, LauncherView, open_launcher_window};
 use clap::Parser;
@@ -132,6 +132,7 @@ fn run_daemon() -> Result<ExitCode> {
         Platform {
             activator: Arc::new(ShellActivator),
             paster: Arc::new(ShellPaster),
+            text_paster: Arc::new(ShellPaster),
             opener: Arc::new(ShellOpener),
             themes: Arc::clone(&theme_state),
             settings: {
@@ -266,7 +267,42 @@ impl Daemon {
         );
     }
 
-    fn handle(daemon: &SharedDaemon, command: CommandEnvelope, cx: &mut App) {
+    fn apply_selection(daemon: &SharedDaemon, request: &mut CommandRequest) {
+        let Ok(extension) = GnomeExtension::connect() else {
+            warn!("--selection requested but GNOME extension is unavailable");
+            return;
+        };
+        if !extension.has_capability(SELECTION_CAPABILITY) {
+            warn!("--selection requested but GNOME extension lacks {SELECTION_CAPABILITY}");
+            return;
+        }
+        let (text, source) = match extension.selection() {
+            Ok(pair) => pair,
+            Err(error) => {
+                warn!(%error, "failed to read active selection");
+                return;
+            }
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        let origin = match source.as_str() {
+            "selection" => "Selected text",
+            "clipboard" => "Clipboard",
+            _ => "Input",
+        };
+        if request.plugin.as_deref() == Some(askoala_ai::TRANSLATE_COMMAND_ID) {
+            daemon
+                .borrow()
+                .catalog
+                .ai()
+                .translate()
+                .trigger_auto_translate(&text, origin);
+        }
+        request.query = Some(text);
+    }
+
+    fn handle(daemon: &SharedDaemon, mut command: CommandEnvelope, cx: &mut App) {
         if daemon.borrow().handing_off {
             command.respond(CommandResponse::restart_required(
                 "handing over to the GNOME-supervised daemon",
@@ -274,7 +310,13 @@ impl Daemon {
             return;
         }
         let handle = daemon.borrow().window.as_ref().map(|window| window.handle);
-        let response = match plan_window(command.request.action, handle.is_some()) {
+        let step = plan_window(command.request.action, handle.is_some());
+        if command.request.use_selection && matches!(step, WindowStep::Open | WindowStep::Refocus) {
+            Self::apply_selection(daemon, &mut command.request);
+            // Only read selection once even if Refocus retries into Open.
+            command.request.use_selection = false;
+        }
+        let response = match step {
             WindowStep::Open => match Self::open(daemon, &command.request, cx) {
                 Ok(()) => {
                     tracing::debug!(
@@ -565,6 +607,16 @@ impl askoala_quicklinks::UriOpener for ShellOpener {
             Some("opened") => Ok(()),
             _ => askoala_quicklinks::GioOpener.open(uri),
         }
+    }
+}
+
+impl askoala_ai::TextPaster for ShellPaster {
+    fn target(&self) -> Option<String> {
+        <Self as Paster>::target(self)
+    }
+
+    fn paste(&self, text: &str) -> Result<bool, String> {
+        <Self as Paster>::paste(self, text)
     }
 }
 

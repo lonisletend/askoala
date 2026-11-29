@@ -21,6 +21,7 @@ use tracing::info;
 
 pub(crate) const COMMAND_ID: &str = "settings";
 const HOTKEY_ID: &str = "hotkey";
+const TRANSLATE_HOTKEY_ID: &str = "translate_hotkey";
 const RESTART_ID: &str = "restart";
 const FORM_PREFIX: &str = "setting:";
 
@@ -38,6 +39,8 @@ pub(crate) struct SettingsProvider {
     paths: AppPaths,
     /// Command a new global shortcut runs.
     toggle_command: String,
+    /// Command the translate-selection global shortcut runs.
+    translate_command: String,
     notify: Notify,
     notice: Mutex<Option<String>>,
     /// Restart-only settings changed since the daemon started.
@@ -53,6 +56,10 @@ impl SettingsProvider {
         Self {
             paths: paths.clone(),
             toggle_command: format!("{} --toggle", executable.display()),
+            translate_command: format!(
+                "{} --toggle --plugin ai.translate --selection",
+                executable.display()
+            ),
             notify,
             notice: Mutex::default(),
             pending_restart: Mutex::new(false),
@@ -257,6 +264,74 @@ impl SettingsProvider {
         }
     }
 
+    fn translate_hotkey_item(&self) -> ListItem {
+        let current = hotkey::current_translate();
+        let (shown, body) = match &current {
+            Ok(Some(shortcut)) if !shortcut.binding.is_empty() => (
+                hotkey::display(&shortcut.binding),
+                format!(
+                    "GNOME custom shortcut “{}” runs “{}”. Reads highlighted text (or the \
+                     clipboard when nothing is selected) and opens AI Translate immediately.",
+                    shortcut.name,
+                    shortcut.command.trim()
+                ),
+            ),
+            Ok(_) => (
+                "Not set".to_owned(),
+                "No shortcut is set for translating selected text yet. Reads the active \
+                 selection, falling back to the clipboard."
+                    .to_owned(),
+            ),
+            Err(error) => (
+                "Unavailable".to_owned(),
+                format!("Cannot read GNOME shortcuts: {error}"),
+            ),
+        };
+        let binding = current
+            .ok()
+            .flatten()
+            .map(|shortcut| hotkey::display(&shortcut.binding))
+            .unwrap_or_default();
+        let form = Form {
+            id: format!("{FORM_PREFIX}{TRANSLATE_HOTKEY_ID}"),
+            title: "Translate Selection Shortcut".to_owned(),
+            description: Some(
+                "Saved as a GNOME custom shortcut. Translates highlighted text (falling back to \
+                 the clipboard). Leave empty to remove it."
+                    .to_owned(),
+            ),
+            fields: vec![
+                FormField::text("value", "Shortcut", binding)
+                    .placeholder("Ctrl+Alt+T")
+                    .info("Modifiers Ctrl, Alt, Shift, Super, then a key, e.g. Alt+T."),
+            ],
+            submit_title: "Save".to_owned(),
+            destructive: false,
+        };
+        ListItem {
+            id: format!("{FORM_PREFIX}{TRANSLATE_HOTKEY_ID}"),
+            title: "Translate Selection Shortcut".to_owned(),
+            subtitle: Some(Section::General.title().to_owned()),
+            icon: Some(Icon::Glyph(section_glyph(Section::General).to_owned())),
+            accessories: vec![shown.clone()],
+            detail: Some(Detail {
+                image: None,
+                body,
+                metadata: vec![
+                    ("Value".to_owned(), shown),
+                    (
+                        "Stored in".to_owned(),
+                        "GNOME Settings → Keyboard".to_owned(),
+                    ),
+                ],
+            }),
+            actions: vec![
+                Action::form("edit", "Change…", form),
+                Action::copy(self.translate_command.clone()),
+            ],
+        }
+    }
+
     fn about_items(&self) -> Vec<ListItem> {
         let config_path = self.paths.config_file();
         let mut items = vec![ListItem {
@@ -339,7 +414,7 @@ impl Provider for SettingsProvider {
             })
             .into_iter()
             .collect();
-        let mut rows = vec![self.hotkey_item()];
+        let mut rows = vec![self.hotkey_item(), self.translate_hotkey_item()];
         rows.extend(
             SETTINGS
                 .iter()
@@ -411,7 +486,7 @@ impl Provider for SettingsProvider {
             .get("value")
             .map(FieldValue::as_text)
             .unwrap_or_default();
-        if key == HOTKEY_ID {
+        if key == HOTKEY_ID || key == TRANSLATE_HOTKEY_ID {
             let accelerator = if input.trim().is_empty() {
                 String::new()
             } else {
@@ -420,12 +495,22 @@ impl Provider for SettingsProvider {
                     Err(error) => return FormOutcome::error("value", error),
                 }
             };
-            return match hotkey::set(&accelerator, &self.toggle_command) {
+            let result = if key == HOTKEY_ID {
+                hotkey::set(&accelerator, &self.toggle_command)
+            } else {
+                hotkey::set_translate(&accelerator, &self.translate_command)
+            };
+            return match result {
                 Ok(()) => {
                     self.set_notice(if accelerator.is_empty() {
                         "Removed the shortcut".to_owned()
-                    } else {
+                    } else if key == HOTKEY_ID {
                         format!("Askoala opens with {}", hotkey::display(&accelerator))
+                    } else {
+                        format!(
+                            "Translate Selection runs with {}",
+                            hotkey::display(&accelerator)
+                        )
                     });
                     FormOutcome::done(ActionOutcome::Refresh)
                 }

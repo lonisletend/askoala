@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
+use askoala_ai::{AiPlugin, TextPaster};
 use askoala_calc::Calculator;
 use askoala_clip_stack::{ClipConfig, ClipStack, Limits, Paster};
 use askoala_core::{
@@ -14,7 +15,9 @@ use askoala_core::{
     provider::{CommandInfo, Provider, ProviderSet},
 };
 use askoala_launch::{AppActivator, LaunchConfig, LaunchProvider};
-use askoala_platform_linux::{CLIPBOARD_CAPABILITY, GnomeExtension, PASTE_CAPABILITY};
+use askoala_platform_linux::{
+    CLIPBOARD_CAPABILITY, GnomeExtension, PASTE_CAPABILITY, SELECTION_CAPABILITY,
+};
 use askoala_plugin_manager::PluginManager;
 use askoala_plugin_runtime::{
     PluginHost, RuntimeConfig, SandboxConfig, SecretStore,
@@ -30,6 +33,7 @@ use tracing::{info, warn};
 pub(crate) struct Catalog {
     host: Arc<PluginHost>,
     clip_stack: Arc<ClipStack>,
+    ai: Arc<AiPlugin>,
     launch: Arc<LaunchProvider>,
     /// The plugin manager and demo commands.
     builtins: Vec<Arc<dyn Provider>>,
@@ -57,6 +61,11 @@ impl Catalog {
             QuickLinks::new(paths.config_dir.join("quicklinks.toml"), platform.opener)
                 .with_favicon_dir(paths.cache_dir.join("favicons")),
         );
+        let ai = Arc::new(AiPlugin::new(
+            paths.config_dir.join("ai.toml"),
+            Arc::clone(host.secrets()),
+            Some(platform.text_paster),
+        ));
         let mut others: Vec<Arc<dyn Provider>> = vec![
             Arc::clone(&clip_stack) as Arc<dyn Provider>,
             Arc::clone(&quicklinks) as Arc<dyn Provider>,
@@ -64,6 +73,7 @@ impl Catalog {
             Arc::new(crate::themes::ThemesProvider::new(platform.themes)),
             platform.settings,
         ];
+        others.extend(ai.providers());
         others.extend(askoala_fake_providers::providers());
         let mut builtin_infos = vec![askoala_launch::command_info()];
         builtin_infos.extend(others.iter().map(|provider| provider.info()));
@@ -98,6 +108,7 @@ impl Catalog {
         Self {
             host,
             clip_stack,
+            ai,
             launch,
             builtins,
             indexed: Mutex::new(commands),
@@ -106,6 +117,10 @@ impl Catalog {
 
     pub(crate) fn clip_stack(&self) -> &Arc<ClipStack> {
         &self.clip_stack
+    }
+
+    pub(crate) fn ai(&self) -> &Arc<AiPlugin> {
+        &self.ai
     }
 
     /// Rediscovers plugins, e.g. after `askoala plugin install`.
@@ -147,6 +162,7 @@ pub(crate) fn clip_config(clipboard: &ClipboardConfig) -> ClipConfig {
 pub(crate) struct Platform {
     pub activator: Arc<dyn AppActivator>,
     pub paster: Arc<dyn Paster>,
+    pub text_paster: Arc<dyn TextPaster>,
     pub opener: Arc<dyn UriOpener>,
     pub themes: Arc<crate::themes::ThemeState>,
     pub settings: Arc<dyn Provider>,
@@ -191,6 +207,14 @@ fn integration_status(
                 "into the previous window"
             } else {
                 "copy only"
+            },
+        ),
+        row(
+            "Selection",
+            if has(SELECTION_CAPABILITY) {
+                "primary selection + clipboard fallback"
+            } else {
+                "unavailable (no selection-v1)"
             },
         ),
         row(
