@@ -778,24 +778,24 @@ mod tests {
     #[test]
     fn normalizes_gateway_urls_with_or_without_version_prefix() {
         assert_eq!(
-            super::endpoint_url("https://www.micuapi.ai", "/v1", "/chat/completions"),
-            "https://www.micuapi.ai/v1/chat/completions"
+            super::endpoint_url("https://gateway.example.com", "/v1", "/chat/completions"),
+            "https://gateway.example.com/v1/chat/completions"
         );
         assert_eq!(
-            super::endpoint_url("https://www.micuapi.ai/", "/v1", "/chat/completions"),
-            "https://www.micuapi.ai/v1/chat/completions"
+            super::endpoint_url("https://gateway.example.com/", "/v1", "/chat/completions"),
+            "https://gateway.example.com/v1/chat/completions"
         );
         assert_eq!(
-            super::endpoint_url("https://www.micuapi.ai/v1", "/v1", "/chat/completions"),
-            "https://www.micuapi.ai/v1/chat/completions"
+            super::endpoint_url("https://gateway.example.com/v1", "/v1", "/chat/completions"),
+            "https://gateway.example.com/v1/chat/completions"
         );
         assert_eq!(
             super::endpoint_url(
-                "https://www.micuapi.ai/v1/chat/completions",
+                "https://gateway.example.com/v1/chat/completions",
                 "/v1",
                 "/chat/completions"
             ),
-            "https://www.micuapi.ai/v1/chat/completions"
+            "https://gateway.example.com/v1/chat/completions"
         );
         assert_eq!(
             super::endpoint_url("https://openrouter.ai/api/v1", "/v1", "/chat/completions"),

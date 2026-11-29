@@ -644,7 +644,7 @@ mod tests {
         let path = dir.path().join("ai.toml");
         fs::write(
             &path,
-            "[provider]\nprotocol = \"openai-chat\"\ngateway_url = \"https://www.micuapi.ai\"\nmodel = \"deepseek-v4\"\ntimeout_seconds = 90\n",
+            "[provider]\nprotocol = \"openai-chat\"\ngateway_url = \"https://gateway.example.com\"\nmodel = \"deepseek-v4\"\ntimeout_seconds = 90\n",
         )
         .unwrap();
         let secrets = Arc::new(MemorySecrets::default());
